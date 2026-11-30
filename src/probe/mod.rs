@@ -6,7 +6,7 @@
 //!
 //! | submodule | source | report fields |
 //! |-----------|--------|---------------|
-//! | [`system`] | SMBIOS Type 1 + Type 0, `/sys/firmware/efi` | `manufacturer`, `model`, `serialNumber`, `firmwareVersion`, `bootModeDetected` |
+//! | [`system`] | SMBIOS Type 1 + Type 0, `/sys/firmware/efi` | `manufacturer`, `model`, `serialNumber`, `systemUUID`, `firmwareVersion`, `bootModeDetected` |
 //! | [`cpu`] | SMBIOS Type 4 | `cpus[]` — one entry per populated central package |
 //! | [`memory`] | SMBIOS Type 17 | `memory[]` — one entry per populated DIMM |
 //! | [`disk`] | `/sys/block` | `disks[]` — one entry per fixed block device |
@@ -70,6 +70,11 @@ fn assemble(
         nics,
         boot_mode_detected: system.boot_mode,
         firmware_version: system.firmware_version,
+        contract_version: Some(crate::CONTRACT_VERSION.to_string()),
+        system_uuid: system.system_uuid,
+        // Set by the run, which knows the NIC it brought up and the disk it selected.
+        boot_mac_address: None,
+        target_disk: None,
     }
 }
 
@@ -257,5 +262,13 @@ mod tests {
         assert!(report.memory.is_empty());
         assert!(report.disks.is_empty());
         assert!(report.nics.is_empty());
+        // The v4.5 fields: the version is always known, the rest are not.
+        assert_eq!(
+            report.contract_version.as_deref(),
+            Some(crate::CONTRACT_VERSION)
+        );
+        assert_eq!(report.system_uuid, None);
+        assert_eq!(report.boot_mac_address, None);
+        assert_eq!(report.target_disk, None);
     }
 }

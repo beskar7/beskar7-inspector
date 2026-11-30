@@ -130,7 +130,8 @@ pub enum RunError {
 /// bootstrap data, writing any disk, or rebooting) — the CI / report-only mode
 /// (§9.0). Otherwise it runs both phases and, on success, **does not return** (the
 /// host reboots in [`deploy::reboot_now`]). In clean mode it runs [`run_clean`]
-/// instead, which powers the host off on success.
+/// instead, which powers the host off on success. In inspect mode it runs Phase 1
+/// only and powers the host off ([`run_inspect`]).
 pub fn run(dry_run: bool) -> Result<(), RunError> {
     if !dry_run {
         mount_pseudo_filesystems()?;
@@ -145,6 +146,7 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
 
     let params = BootParams::from_proc_cmdline()?;
 
+    let mut boot_iface = None;
     if !dry_run {
         // Load the curated storage/network/fs drivers so /sys/block and
         // /sys/class/net are populated before probing, and ext4 is available for
@@ -167,6 +169,7 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
         if let Err(e) = net::write_resolv_conf(&net.dns) {
             eprintln!("beskar7-inspector: could not write /etc/resolv.conf: {e}");
         }
+        boot_iface = Some(net.iface);
     }
 
     if params.mode == BootMode::Clean {
@@ -174,7 +177,7 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
     }
 
     // ── Phase 1: enroll & inspect (always) ──────────────────────────────────
-    let report = probe::collect();
+    let mut report = probe::collect();
     // Select the target disk now so the choice (or its absence) is logged during
     // enrollment; it is only *required* for Phase 2. min_bytes is 0 here — the
     // image size is unknown until the stream, and deploy caps the write at the
@@ -187,6 +190,18 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
             t.size_bytes
         ),
         Err(e) => eprintln!("beskar7-inspector: no target disk yet: {e}"),
+    }
+    if let Some(iface) = &boot_iface {
+        report.set_boot_nic(iface);
+    }
+    if let Ok(t) = &target {
+        report.set_target_disk(&t.dev_path());
+    }
+
+    if params.mode == BootMode::Inspect {
+        return run_inspect(dry_run, params.debug, || {
+            CallbackClient::new(&params)?.submit_report(&report)
+        });
     }
 
     let client = CallbackClient::new(&params)?;
@@ -285,6 +300,31 @@ fn run_clean(params: &BootParams, dry_run: bool) -> Result<(), RunError> {
     )?;
     eprintln!("beskar7-inspector: cleaned callback accepted, powering off");
     Err(RunError::Deploy(deploy::power_off_now()))
+}
+
+/// The inspect run (v4.5 §9.4): post the report, then power off. It gets only the
+/// report callback, so it cannot call another endpoint or touch a disk.
+fn run_inspect(
+    dry_run: bool,
+    debug: bool,
+    submit: impl FnOnce() -> Result<(), ClientError>,
+) -> Result<(), RunError> {
+    let result = submit().map_err(RunError::from);
+    match &result {
+        Ok(()) => eprintln!("beskar7-inspector: inspection report accepted"),
+        Err(e) => eprintln!("beskar7-inspector: inspection report not accepted: {e}"),
+    }
+    if !powers_off_after_inspect(&result, dry_run, debug) {
+        return result;
+    }
+    eprintln!("beskar7-inspector: inspect run done, powering off");
+    Err(RunError::Deploy(deploy::power_off_now()))
+}
+
+/// An inspect run powers off on success and on failure, except in `--dry-run`, and
+/// except on a failure with `beskar7.debug`, which keeps the host up to look at.
+fn powers_off_after_inspect(result: &Result<(), RunError>, dry_run: bool, debug: bool) -> bool {
+    !dry_run && (result.is_ok() || !debug)
 }
 
 /// Report a wipe outcome: `/cleaned` only when every disk was wiped, otherwise
@@ -1110,6 +1150,44 @@ mod tests {
     }
 
     // --- clean mode: /cleaned only when every disk was wiped ----------------------
+
+    #[test]
+    fn an_inspect_run_posts_the_report_once_and_nothing_else() {
+        // run_inspect gets only the report callback, so no other endpoint is reachable.
+        let mut calls = 0;
+        let result = run_inspect(true, false, || {
+            calls += 1;
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn an_unauthorized_inspect_report_is_not_retried_by_the_run() {
+        let mut calls = 0;
+        let result = run_inspect(true, false, || {
+            calls += 1;
+            Err(ClientError::Http(401))
+        });
+        assert!(matches!(
+            result,
+            Err(RunError::Client(ClientError::Http(401)))
+        ));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn an_inspect_run_powers_off_unless_dry_run_or_debugging_a_failure() {
+        let ok = || Ok(());
+        let failed = || Err(RunError::Client(ClientError::Http(401)));
+        assert!(powers_off_after_inspect(&ok(), false, false));
+        assert!(powers_off_after_inspect(&ok(), false, true));
+        assert!(powers_off_after_inspect(&failed(), false, false));
+        assert!(!powers_off_after_inspect(&failed(), false, true));
+        assert!(!powers_off_after_inspect(&ok(), true, false));
+        assert!(!powers_off_after_inspect(&failed(), true, false));
+    }
 
     #[test]
     fn a_full_wipe_reports_cleaned_only() {

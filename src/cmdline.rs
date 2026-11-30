@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::net::StaticIp;
 use crate::secret::Secret;
 
-/// What the controller booted the inspector for (`beskar7.mode`, contract v4.4 §5).
+/// What the controller booted the inspector for (`beskar7.mode`, contract v4.5 §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BootMode {
     /// No `beskar7.mode`: inspect, then provision.
@@ -20,12 +20,16 @@ pub enum BootMode {
     Provision,
     /// `beskar7.mode=clean`: wipe every disk of a released host and report (§9.3).
     Clean,
+    /// `beskar7.mode=inspect`: report an unclaimed host, touch no disk, power off (§9.4).
+    Inspect,
 }
 
 /// The cmdline key that selects the boot mode.
 const MODE_KEY: &str = "beskar7.mode";
 /// The `beskar7.mode` value of a cleaning boot.
 const MODE_CLEAN: &str = "clean";
+/// The `beskar7.mode` value of an onboarding (inspect) boot.
+const MODE_INSPECT: &str = "inspect";
 
 /// The boot parameters the controller renders onto the kernel cmdline (§5).
 ///
@@ -97,7 +101,8 @@ pub struct BootParams {
     pub timeout: Option<Duration>,
     /// `beskar7.debug` — verbose logging / debug shell on failure.
     pub debug: bool,
-    /// `beskar7.mode`; in [`BootMode::Clean`] the target, digest, provider-id, disk and ip are empty.
+    /// `beskar7.mode`; in [`BootMode::Clean`] and [`BootMode::Inspect`] the target, digest,
+    /// provider-id, disk and ip are empty.
     pub mode: BootMode,
 }
 
@@ -117,7 +122,7 @@ pub enum CmdlineError {
     /// silently falling back to DHCP.
     #[error("beskar7.ip is not a valid static network spec (<ip>::<gw>:<mask>[:<dns>])")]
     InvalidStaticIp,
-    /// `beskar7.mode` was present with a value other than `clean`.
+    /// `beskar7.mode` was present with a value other than `clean` or `inspect`.
     #[error("beskar7.mode is not a known mode")]
     InvalidMode,
     /// `/proc/cmdline` could not be read.
@@ -190,11 +195,12 @@ impl BootParams {
         let mode = match mode {
             None => BootMode::Provision,
             Some(MODE_CLEAN) => BootMode::Clean,
+            Some(MODE_INSPECT) => BootMode::Inspect,
             Some(_) => return Err(CmdlineError::InvalidMode),
         };
 
-        // A cleaning boot carries none of a claim's parameters, and ignores any it is given (§9.3).
-        if mode == BootMode::Clean {
+        // A cleaning or inspect boot carries none of a claim's parameters, and ignores any it is given (§5).
+        if mode != BootMode::Provision {
             target = Some(String::new());
             target_digest = Some(String::new());
             provider_id = Some(String::new());
@@ -330,6 +336,33 @@ mod tests {
         assert!(p.provider_id.is_empty());
         assert_eq!(p.disk, None);
         assert_eq!(p.ip, None);
+    }
+
+    #[test]
+    fn inspect_mode_ignores_a_claims_parameters() {
+        let line = format!(
+            "{} beskar7.target=https://t beskar7.target-digest={DIGEST} \
+             beskar7.provider-id=b7://ns/h beskar7.disk=sda beskar7.ip=not-an-ip",
+            CLEAN.replace("beskar7.mode=clean", "beskar7.mode=inspect")
+        );
+        let p = BootParams::parse(&line).expect("valid");
+        assert_eq!(p.mode, BootMode::Inspect);
+        assert!(p.target.is_empty());
+        assert!(p.target_digest.is_empty());
+        assert!(p.provider_id.is_empty());
+        assert_eq!(p.disk, None);
+        assert_eq!(p.ip, None);
+    }
+
+    #[test]
+    fn inspect_mode_still_requires_the_callback_parameters() {
+        match BootParams::parse("beskar7.mode=inspect beskar7.api=https://h").unwrap_err() {
+            CmdlineError::MissingRequired(names) => {
+                assert!(names.contains("beskar7.token"), "names: {names}");
+                assert!(!names.contains("beskar7.target"), "names: {names}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]

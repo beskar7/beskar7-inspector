@@ -12,9 +12,10 @@
 //! Conventions that make the drift guard bite:
 //!   * Field order mirrors the contract for human-diff friendliness (serde emits
 //!     in declaration order).
-//!   * No `skip_serializing_if`: every field is always serialized, so a struct
-//!     field the fixture does not carry surfaces as a JSON key the golden value
-//!     lacks (reverse-drift catch).
+//!   * No `skip_serializing_if` on the v1 fields: they are always serialized, so a
+//!     struct field the fixture does not carry surfaces as a JSON key the golden
+//!     value lacks (reverse-drift catch). Only the optional v4.5 fields skip a
+//!     `None`, because §6.1 says an unknown value is omitted, never sent empty.
 //!   * `deny_unknown_fields`: a fixture field the structs do not model fails to
 //!     decode with a clear error (forward-drift catch). The inspector is the
 //!     report *producer* and never decodes reports in production, so strict
@@ -40,6 +41,46 @@ pub struct InspectionReport {
     /// `"UEFI"` or `"Legacy"` (§6).
     pub boot_mode_detected: String,
     pub firmware_version: String,
+    /// v4.5, optional: the contract version this inspector implements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_version: Option<String>,
+    /// v4.5, optional: SMBIOS Type 1 UUID, lower-case `8-4-4-4-12`.
+    #[serde(
+        default,
+        rename = "systemUUID",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub system_uuid: Option<String>,
+    /// v4.5, optional: MAC of the provisioning NIC, one of `nics[].macAddress`.
+    #[serde(
+        default,
+        rename = "bootMACAddress",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub boot_mac_address: Option<String>,
+    /// v4.5, optional: the §9.1 step 2 disk, one of `disks[].name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_disk: Option<String>,
+}
+
+impl InspectionReport {
+    /// Set `bootMACAddress` to the MAC of the `nics[]` entry named `iface`, if any (§6.1).
+    pub fn set_boot_nic(&mut self, iface: &str) {
+        self.boot_mac_address = self
+            .nics
+            .iter()
+            .find(|n| n.name == iface && !n.mac_address.is_empty())
+            .map(|n| n.mac_address.clone());
+    }
+
+    /// Set `targetDisk` only if it names one of `disks[]` (§6.1).
+    pub fn set_target_disk(&mut self, name: &str) {
+        self.target_disk = self
+            .disks
+            .iter()
+            .any(|d| d.name == name)
+            .then(|| name.to_string());
+    }
 }
 
 /// One entry **per physical CPU package** (SMBIOS Type 4).
@@ -100,4 +141,69 @@ pub struct Nic {
     /// §6.1: a real JSON array of individual address strings — never a single
     /// comma-joined string.
     pub ip_addresses: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report() -> InspectionReport {
+        InspectionReport {
+            manufacturer: String::new(),
+            model: String::new(),
+            serial_number: String::new(),
+            cpus: Vec::new(),
+            memory: Vec::new(),
+            disks: vec![Disk {
+                name: "/dev/sda".into(),
+                model: String::new(),
+                size_gb: 100,
+                disk_type: "SSD".into(),
+                serial_number: String::new(),
+            }],
+            nics: vec![Nic {
+                name: "eno1".into(),
+                mac_address: "aa:bb:cc:dd:ee:01".into(),
+                driver: String::new(),
+                speed: String::new(),
+                ip_addresses: Vec::new(),
+            }],
+            boot_mode_detected: "UEFI".into(),
+            firmware_version: String::new(),
+            contract_version: None,
+            system_uuid: None,
+            boot_mac_address: None,
+            target_disk: None,
+        }
+    }
+
+    #[test]
+    fn the_boot_nic_and_target_disk_are_set_only_when_listed() {
+        let mut r = report();
+        r.set_boot_nic("eno1");
+        r.set_target_disk("/dev/sda");
+        assert_eq!(r.boot_mac_address.as_deref(), Some("aa:bb:cc:dd:ee:01"));
+        assert_eq!(r.target_disk.as_deref(), Some("/dev/sda"));
+
+        r.set_boot_nic("eno2");
+        r.set_target_disk("/dev/sdb");
+        assert_eq!(r.boot_mac_address, None);
+        assert_eq!(r.target_disk, None);
+    }
+
+    #[test]
+    fn unknown_optional_fields_are_omitted_not_sent_empty() {
+        let json = serde_json::to_value(report()).expect("serialize");
+        for key in [
+            "contractVersion",
+            "systemUUID",
+            "bootMACAddress",
+            "targetDisk",
+        ] {
+            assert!(
+                json.get(key).is_none(),
+                "{key} must be omitted when unknown"
+            );
+        }
+    }
 }
