@@ -158,7 +158,15 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
         // NIC driver was loaded above, but the link is down and unaddressed, and
         // kernel ip=dhcp can't help with a module loaded post-boot (D-013). Needs
         // the cmdline (for BOOTIF), so it runs after the parse and before probe.
-        let net = net::bring_up_provisioning_network(&params)?;
+        let net = match net::bring_up_provisioning_network(&params) {
+            Ok(net) => net,
+            // An inspect run that can't reach the network ends like one whose report failed.
+            Err(e) if params.mode == BootMode::Inspect => {
+                eprintln!("beskar7-inspector: network not up, no report sent: {e}");
+                return end_inspect(Err(e.into()), dry_run, params.debug);
+            }
+            Err(e) => return Err(e.into()),
+        };
         eprintln!(
             "beskar7-inspector: network up on {} ({}/{})",
             net.iface, net.ip, net.prefix_len
@@ -314,6 +322,12 @@ fn run_inspect(
         Ok(()) => eprintln!("beskar7-inspector: inspection report accepted"),
         Err(e) => eprintln!("beskar7-inspector: inspection report not accepted: {e}"),
     }
+    end_inspect(result, dry_run, debug)
+}
+
+/// End an inspect run: power off, or hand `result` back to `main` when
+/// [`powers_off_after_inspect`] says to keep the host up.
+fn end_inspect(result: Result<(), RunError>, dry_run: bool, debug: bool) -> Result<(), RunError> {
     if !powers_off_after_inspect(&result, dry_run, debug) {
         return result;
     }

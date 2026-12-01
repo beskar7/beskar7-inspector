@@ -30,6 +30,15 @@ use std::path::Path;
 /// Canonical Linux sysfs path of the raw SMBIOS structure table.
 pub const DMI_TABLE_PATH: &str = "/sys/firmware/dmi/tables/DMI";
 
+/// Linux sysfs path of the SMBIOS entry point, which carries the SMBIOS version.
+pub const ENTRY_POINT_PATH: &str = "/sys/firmware/dmi/tables/smbios_entry_point";
+/// Anchor of the SMBIOS 2.x (32-bit) entry point.
+const ANCHOR_SM: &[u8] = b"_SM_";
+/// Anchor of the SMBIOS 3.x (64-bit) entry point.
+const ANCHOR_SM3: &[u8] = b"_SM3_";
+/// Anchor of the legacy DMI entry point, used when there is no `_SM_` header.
+const ANCHOR_DMI: &[u8] = b"_DMI_";
+
 /// SMBIOS structure type for the end-of-table marker (DSP0134 §7.45). Parsing
 /// stops once this structure is consumed.
 pub const TYPE_END_OF_TABLE: u8 = 127;
@@ -138,6 +147,47 @@ pub fn from_sysfs() -> Result<Vec<Structure>, SmbiosError> {
 pub fn from_path(path: impl AsRef<Path>) -> Result<Vec<Structure>, SmbiosError> {
     let raw = std::fs::read(path)?;
     parse_table(&raw)
+}
+
+/// An SMBIOS version, ordered by major then minor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub major: u8,
+    pub minor: u8,
+}
+
+impl Version {
+    pub const fn new(major: u8, minor: u8) -> Self {
+        Version { major, minor }
+    }
+}
+
+/// The host's SMBIOS version from [`ENTRY_POINT_PATH`]; `None` if unreadable or unknown.
+pub fn version_from_sysfs() -> Option<Version> {
+    parse_entry_point(&std::fs::read(ENTRY_POINT_PATH).ok()?)
+}
+
+/// The SMBIOS version in an entry point, read as the kernel's `dmi_present` and
+/// `dmi_smbios3_present` do (`drivers/firmware/dmi_scan.c`).
+pub fn parse_entry_point(raw: &[u8]) -> Option<Version> {
+    if raw.starts_with(ANCHOR_SM3) {
+        return Some(Version::new(*raw.get(7)?, *raw.get(8)?));
+    }
+    if raw.starts_with(ANCHOR_SM) {
+        let version = Version::new(*raw.get(6)?, *raw.get(7)?);
+        // Some BIOSes report a wrong 2.x version; the kernel fixes these up.
+        return Some(match (version.major, version.minor) {
+            (2, 0x1f) | (2, 0x21) => Version::new(2, 3),
+            (2, 0x33) => Version::new(2, 6),
+            _ => version,
+        });
+    }
+    if raw.starts_with(ANCHOR_DMI) {
+        // A BCD revision, `0x24` is 2.4.
+        let bcd = *raw.get(14)?;
+        return Some(Version::new(bcd >> 4, bcd & 0x0f));
+    }
+    None
 }
 
 /// Parse a raw SMBIOS structure-table blob into its [`Structure`]s.
@@ -396,5 +446,41 @@ mod tests {
     #[test]
     fn empty_blob_yields_no_structures() {
         assert!(parse_table(&[]).expect("valid").is_empty());
+    }
+
+    #[test]
+    fn the_version_is_read_from_each_entry_point_form() {
+        let mut sm = b"_SM_\0\x1f\x02\x08".to_vec();
+        assert_eq!(parse_entry_point(&sm), Some(Version::new(2, 8)));
+        sm[7] = 0x05;
+        assert_eq!(parse_entry_point(&sm), Some(Version::new(2, 5)));
+
+        let sm3 = b"_SM3_\0\x18\x03\x02\x00".to_vec();
+        assert_eq!(parse_entry_point(&sm3), Some(Version::new(3, 2)));
+
+        // Legacy DMI: BCD revision at byte 14, 0x24 is 2.4.
+        let mut dmi = b"_DMI_".to_vec();
+        dmi.resize(15, 0);
+        dmi[14] = 0x24;
+        assert_eq!(parse_entry_point(&dmi), Some(Version::new(2, 4)));
+    }
+
+    #[test]
+    fn known_bad_versions_are_fixed_up_like_the_kernel() {
+        for (minor, fixed) in [
+            (0x1f, Version::new(2, 3)),
+            (0x21, Version::new(2, 3)),
+            (0x33, Version::new(2, 6)),
+        ] {
+            let sm = [b'_', b'S', b'M', b'_', 0, 0x1f, 0x02, minor];
+            assert_eq!(parse_entry_point(&sm), Some(fixed), "2.{minor}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_short_entry_point_has_no_version() {
+        assert_eq!(parse_entry_point(b""), None);
+        assert_eq!(parse_entry_point(b"_SM_\0\x1f"), None);
+        assert_eq!(parse_entry_point(b"garbage-entry-point"), None);
     }
 }

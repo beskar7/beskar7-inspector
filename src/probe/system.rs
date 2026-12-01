@@ -15,7 +15,7 @@
 use std::path::Path;
 
 use super::cleaned;
-use crate::smbios::Structure;
+use crate::smbios::{Structure, Version};
 
 /// SMBIOS structure type: BIOS Information (DSP0134 §7.1).
 const TYPE_BIOS: u8 = 0;
@@ -34,6 +34,8 @@ const OFF_SYS_SERIAL: usize = 0x07;
 const OFF_SYS_UUID: usize = 0x08;
 /// Length of the Type 1 UUID field.
 const UUID_LEN: usize = 16;
+/// From this SMBIOS version on, the first three UUID fields are little-endian.
+const UUID_LITTLE_ENDIAN_SINCE: Version = Version::new(2, 6);
 
 /// Canonical sysfs marker for UEFI boot: the kernel only creates this directory
 /// when booted via UEFI.
@@ -53,8 +55,6 @@ pub struct SystemInfo {
     pub serial_number: String,
     pub firmware_version: String,
     pub boot_mode: String,
-    /// `None` when Type 1 has no UUID, or it is all `00` (not present) or all `FF` (not set).
-    pub system_uuid: Option<String>,
 }
 
 impl SystemInfo {
@@ -80,26 +80,35 @@ impl SystemInfo {
                 BOOT_MODE_LEGACY
             }
             .to_string(),
-            system_uuid: system.and_then(system_uuid),
         }
     }
 }
 
-/// The Type 1 UUID in the `/sys/class/dmi/id/product_uuid` form: the first three
-/// fields little-endian, as SMBIOS 2.6+ specifies (contract §6).
-fn system_uuid(system: &Structure) -> Option<String> {
-    let b: Vec<u8> = (OFF_SYS_UUID..OFF_SYS_UUID + UUID_LEN)
+/// The Type 1 UUID in the `/sys/class/dmi/id/product_uuid` form (contract §6). Like the
+/// kernel, the first three fields are little-endian from SMBIOS 2.6 on and as stored below.
+///
+/// `None` when there is no UUID, it is all `00` (not present) or all `FF` (not set), or the
+/// version is unknown, since the byte order then can't be told.
+pub fn system_uuid(structures: &[Structure], version: Option<Version>) -> Option<String> {
+    let little_endian = version? >= UUID_LITTLE_ENDIAN_SINCE;
+    let system = find_type(structures, TYPE_SYSTEM)?;
+    let mut b: Vec<u8> = (OFF_SYS_UUID..OFF_SYS_UUID + UUID_LEN)
         .map(|off| system.byte(off))
         .collect::<Option<_>>()?;
     if b.iter().all(|&x| x == 0x00) || b.iter().all(|&x| x == 0xff) {
         return None;
     }
+    if little_endian {
+        b[0..4].reverse();
+        b[4..6].reverse();
+        b[6..8].reverse();
+    }
     let hex = |bytes: &[u8]| bytes.iter().map(|x| format!("{x:02x}")).collect::<String>();
     Some(format!(
-        "{:08x}-{:04x}-{:04x}-{}-{}",
-        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        u16::from_le_bytes([b[4], b[5]]),
-        u16::from_le_bytes([b[6], b[7]]),
+        "{}-{}-{}-{}-{}",
+        hex(&b[0..4]),
+        hex(&b[4..6]),
+        hex(&b[6..8]),
         hex(&b[8..10]),
         hex(&b[10..16]),
     ))
@@ -197,34 +206,56 @@ mod tests {
         encode_structure(TYPE_SYSTEM, 0x0001, &formatted, &["ACME", "Server9000"])
     }
 
+    /// The bytes of the golden report's systemUUID on SMBIOS 2.6+.
+    const RAW_UUID: [u8; UUID_LEN] = [
+        0x44, 0x45, 0x4c, 0x4c, 0x42, 0x00, 0x10, 0x35, 0x80, 0x51, 0xb4, 0xc0, 0x4f, 0x56, 0x54,
+        0x31,
+    ];
+
     #[test]
-    fn uuid_is_decoded_with_the_first_three_fields_little_endian() {
-        // The bytes of the golden report's systemUUID, 4c4c4544-0042-3510-8051-b4c04f565431.
-        let raw = [
-            0x44, 0x45, 0x4c, 0x4c, 0x42, 0x00, 0x10, 0x35, 0x80, 0x51, 0xb4, 0xc0, 0x4f, 0x56,
-            0x54, 0x31,
-        ];
-        let info = SystemInfo::from_parts(&table(&[system_with_uuid(raw)]), true);
+    fn from_smbios_2_6_the_first_three_fields_are_little_endian() {
+        let structures = table(&[system_with_uuid(RAW_UUID)]);
+        for version in [Version::new(2, 6), Version::new(3, 2)] {
+            assert_eq!(
+                system_uuid(&structures, Some(version)).as_deref(),
+                Some("4c4c4544-0042-3510-8051-b4c04f565431"),
+                "{version:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn before_smbios_2_6_the_uuid_is_read_as_stored() {
+        let structures = table(&[system_with_uuid(RAW_UUID)]);
         assert_eq!(
-            info.system_uuid.as_deref(),
-            Some("4c4c4544-0042-3510-8051-b4c04f565431")
+            system_uuid(&structures, Some(Version::new(2, 5))).as_deref(),
+            Some("44454c4c-4200-1035-8051-b4c04f565431")
         );
+    }
+
+    #[test]
+    fn an_unknown_version_omits_the_uuid() {
+        let structures = table(&[system_with_uuid(RAW_UUID)]);
+        assert_eq!(system_uuid(&structures, None), None);
     }
 
     #[test]
     fn an_all_zero_or_all_ff_uuid_is_omitted() {
         for fill in [0x00, 0xff] {
-            let info = SystemInfo::from_parts(&table(&[system_with_uuid([fill; UUID_LEN])]), true);
-            assert_eq!(info.system_uuid, None, "fill {fill:#x}");
+            let structures = table(&[system_with_uuid([fill; UUID_LEN])]);
+            assert_eq!(
+                system_uuid(&structures, Some(Version::new(2, 8))),
+                None,
+                "{fill:#x}"
+            );
         }
     }
 
     #[test]
     fn a_type1_without_a_uuid_field_has_no_uuid() {
-        let info = SystemInfo::from_parts(&table(&[system_structure()]), true);
-        assert_eq!(info.system_uuid, None);
-        let info = SystemInfo::from_parts(&table(&[]), true);
-        assert_eq!(info.system_uuid, None);
+        let v = Some(Version::new(2, 8));
+        assert_eq!(system_uuid(&table(&[system_structure()]), v), None);
+        assert_eq!(system_uuid(&table(&[]), v), None);
     }
 
     #[test]

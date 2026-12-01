@@ -6,7 +6,7 @@
 //!
 //! | submodule | source | report fields |
 //! |-----------|--------|---------------|
-//! | [`system`] | SMBIOS Type 1 + Type 0, `/sys/firmware/efi` | `manufacturer`, `model`, `serialNumber`, `systemUUID`, `firmwareVersion`, `bootModeDetected` |
+//! | [`system`] | SMBIOS Type 1 + Type 0 + entry point, `/sys/firmware/efi` | `manufacturer`, `model`, `serialNumber`, `systemUUID`, `firmwareVersion`, `bootModeDetected` |
 //! | [`cpu`] | SMBIOS Type 4 | `cpus[]` — one entry per populated central package |
 //! | [`memory`] | SMBIOS Type 17 | `memory[]` — one entry per populated DIMM |
 //! | [`disk`] | `/sys/block` | `disks[]` — one entry per fixed block device |
@@ -44,9 +44,19 @@ pub mod system;
 /// simply empty), rather than failing inspection outright. The controller
 /// validates the report against its hardware requirements regardless.
 pub fn collect() -> InspectionReport {
-    let structures = smbios::from_sysfs().unwrap_or_default();
-    let efi_present = Path::new(system::EFI_SYSFS_PATH).exists();
-    assemble(&structures, efi_present, disk::collect(), nic::collect())
+    let firmware = Firmware {
+        structures: smbios::from_sysfs().unwrap_or_default(),
+        smbios_version: smbios::version_from_sysfs(),
+        efi_present: Path::new(system::EFI_SYSFS_PATH).exists(),
+    };
+    assemble(&firmware, disk::collect(), nic::collect())
+}
+
+/// What the firmware tells us: the SMBIOS table, its version and the EFI marker.
+struct Firmware {
+    structures: Vec<Structure>,
+    smbios_version: Option<smbios::Version>,
+    efi_present: bool,
 }
 
 /// Pure assembly used by [`collect`] and the tests: map the parsed SMBIOS
@@ -54,12 +64,12 @@ pub fn collect() -> InspectionReport {
 /// report's fields. Keeping this free of I/O makes the field wiring testable
 /// without a live host.
 fn assemble(
-    structures: &[Structure],
-    efi_present: bool,
+    firmware: &Firmware,
     disks: Vec<crate::report::Disk>,
     nics: Vec<crate::report::Nic>,
 ) -> InspectionReport {
-    let system = SystemInfo::from_parts(structures, efi_present);
+    let structures = firmware.structures.as_slice();
+    let system = SystemInfo::from_parts(structures, firmware.efi_present);
     InspectionReport {
         manufacturer: system.manufacturer,
         model: system.model,
@@ -71,7 +81,7 @@ fn assemble(
         boot_mode_detected: system.boot_mode,
         firmware_version: system.firmware_version,
         contract_version: Some(crate::CONTRACT_VERSION.to_string()),
-        system_uuid: system.system_uuid,
+        system_uuid: system::system_uuid(structures, firmware.smbios_version),
         // Set by the run, which knows the NIC it brought up and the disk it selected.
         boot_mac_address: None,
         target_disk: None,
@@ -226,7 +236,12 @@ mod tests {
         let disks = vec![sample_disk()];
         let nics = vec![sample_nic()];
 
-        let report = assemble(&structures, true, disks.clone(), nics.clone());
+        let firmware = Firmware {
+            structures,
+            smbios_version: Some(smbios::Version::new(2, 8)),
+            efi_present: true,
+        };
+        let report = assemble(&firmware, disks.clone(), nics.clone());
 
         // Scalar identity comes from the SMBIOS system/BIOS collectors.
         assert_eq!(report.manufacturer, "TestCorp");
@@ -252,7 +267,12 @@ mod tests {
         // An empty table and absent EFI marker: identity fields are empty,
         // collections are empty, and boot mode falls back to Legacy — the
         // graceful-degradation contract `collect` relies on.
-        let report = assemble(&[], false, Vec::new(), Vec::new());
+        let firmware = Firmware {
+            structures: Vec::new(),
+            smbios_version: None,
+            efi_present: false,
+        };
+        let report = assemble(&firmware, Vec::new(), Vec::new());
         assert_eq!(report.manufacturer, "");
         assert_eq!(report.model, "");
         assert_eq!(report.serial_number, "");
