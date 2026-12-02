@@ -99,7 +99,7 @@ pub struct BootParams {
     pub ip: Option<StaticIp>,
     /// `beskar7.timeout` — optional inspector-side overall timeout.
     pub timeout: Option<Duration>,
-    /// `beskar7.debug` — verbose logging / debug shell on failure.
+    /// `beskar7.debug`: asks for verbose console logging (§10.2); there is no debug shell.
     pub debug: bool,
     /// `beskar7.mode`; in [`BootMode::Clean`] and [`BootMode::Inspect`] the target, digest,
     /// provider-id, disk and ip are empty.
@@ -125,6 +125,9 @@ pub enum CmdlineError {
     /// `beskar7.mode` was present with a value other than `clean` or `inspect`.
     #[error("beskar7.mode is not a known mode")]
     InvalidMode,
+    /// `beskar7.mode` was given more than once with different values.
+    #[error("beskar7.mode is given twice with different values")]
+    ConflictingMode,
     /// `/proc/cmdline` could not be read.
     #[error("reading /proc/cmdline")]
     Io(#[from] std::io::Error),
@@ -140,7 +143,8 @@ impl BootParams {
     /// Parse boot parameters from a raw kernel cmdline string.
     ///
     /// Non-`beskar7.*` parameters are ignored. On a duplicate `beskar7.*` key the
-    /// last occurrence wins, matching kernel cmdline convention.
+    /// last occurrence wins, matching kernel cmdline convention, except for
+    /// `beskar7.mode`: two different values are refused (§5, fail closed).
     pub fn parse(cmdline: &str) -> Result<Self, CmdlineError> {
         let mut api = None;
         let mut namespace = None;
@@ -163,7 +167,7 @@ impl BootParams {
             let Some((key, value)) = param.split_once('=') else {
                 // A bare `beskar7.mode` is a mode we don't know, not a provisioning run.
                 if param == MODE_KEY {
-                    mode = Some("");
+                    set_mode(&mut mode, "")?;
                 }
                 continue;
             };
@@ -187,7 +191,7 @@ impl BootParams {
                     }
                 }
                 "beskar7.debug" => debug = value.eq_ignore_ascii_case("true"),
-                MODE_KEY => mode = Some(value),
+                MODE_KEY => set_mode(&mut mode, value)?,
                 _ => {}
             }
         }
@@ -247,6 +251,17 @@ impl BootParams {
             debug,
             mode,
         })
+    }
+}
+
+/// Record a `beskar7.mode` value, refusing one that differs from an earlier one.
+fn set_mode<'a>(mode: &mut Option<&'a str>, value: &'a str) -> Result<(), CmdlineError> {
+    match *mode {
+        Some(earlier) if earlier != value => Err(CmdlineError::ConflictingMode),
+        _ => {
+            *mode = Some(value);
+            Ok(())
+        }
     }
 }
 
@@ -402,17 +417,28 @@ mod tests {
     }
 
     #[test]
-    fn the_last_mode_wins() {
-        let line = format!("{} beskar7.mode=erase beskar7.mode=clean", minimal());
+    fn two_different_modes_are_refused() {
+        for modes in [
+            "beskar7.mode=inspect beskar7.mode=clean",
+            "beskar7.mode=clean beskar7.mode=inspect",
+            "beskar7.mode=erase beskar7.mode=clean",
+            "beskar7.mode beskar7.mode=inspect",
+        ] {
+            let line = format!("{} {modes}", minimal());
+            assert!(
+                matches!(BootParams::parse(&line), Err(CmdlineError::ConflictingMode)),
+                "{modes}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_mode_twice_is_fine() {
+        let line = format!("{} beskar7.mode=inspect beskar7.mode=inspect", minimal());
         assert_eq!(
             BootParams::parse(&line).expect("valid").mode,
-            BootMode::Clean
+            BootMode::Inspect
         );
-        let line = format!("{} beskar7.mode=clean beskar7.mode=erase", minimal());
-        assert!(matches!(
-            BootParams::parse(&line),
-            Err(CmdlineError::InvalidMode)
-        ));
     }
 
     #[test]

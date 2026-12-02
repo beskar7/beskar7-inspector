@@ -1130,8 +1130,9 @@ pub fn reboot_now() -> DeployError {
     }
 }
 
-/// `sync(2)` then power the host off after a cleaning run (v4.4 §4.7). Does not
-/// return on success; the controller forces the host off either way.
+/// `sync(2)` then power the host off after a cleaning run (v4.4 §4.7) or an
+/// inspect run (v4.5 §9.4). Does not return on success; the controller forces
+/// the host off either way.
 pub fn power_off_now() -> DeployError {
     nix::unistd::sync();
     match reboot(RebootMode::RB_POWER_OFF) {

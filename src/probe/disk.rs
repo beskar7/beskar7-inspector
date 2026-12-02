@@ -46,7 +46,7 @@ pub fn collect() -> Vec<Disk> {
 /// so the report is deterministic. Unreadable directories yield no disks rather
 /// than an error — a host with no enumerable block devices is degenerate, not
 /// fatal, for inspection.
-fn collect_from(block_dir: &Path) -> Vec<Disk> {
+pub(crate) fn collect_from(block_dir: &Path) -> Vec<Disk> {
     let Ok(entries) = fs::read_dir(block_dir) else {
         return Vec::new();
     };
@@ -80,7 +80,7 @@ fn decode(block_dir: &Path, name: &OsStr) -> Option<Disk> {
     }
 
     Some(Disk {
-        name: format!("/dev/{name}"),
+        name: crate::target_disk::dev_node(name),
         model: read_trimmed(&dev.join("device/model")).unwrap_or_default(),
         size_gb: sectors * BYTES_PER_SECTOR / BYTES_PER_GB,
         disk_type: disk_type(name, read_trimmed(&dev.join("queue/rotational")).as_deref())

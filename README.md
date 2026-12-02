@@ -138,9 +138,10 @@ claim, the controller boots the inspector with only the callback parameters. It
 brings up the network (DHCP), probes the hardware, picks the disk a claim without
 a pin would write (but never writes it), `POST`s the report and powers off. No
 eligible disk is not a failure. If the network doesn't come up or the report is
-not accepted, it also powers off, unless `beskar7.debug=true`, where it parks so
-the console stays up. A boot whose cmdline can't be parsed parks too, since the
-inspector can't tell it's an inspect boot. It never
+not accepted, it also powers off. While the controller can't be reached it keeps
+retrying the report within `beskar7.timeout` (30 minutes by default). A boot
+whose cmdline can't be parsed parks, since the inspector can't tell it's an
+inspect boot. Two different `beskar7.mode` values on one cmdline are refused. It never
 calls any other endpoint, fetches an image, or touches a disk, the ESP or the UEFI
 boot entries.
 

@@ -1,5 +1,6 @@
 //! PID 1 orchestration: the two-phase enroll/provision pipeline (contract §9),
-//! or the cleaning run when booted with `beskar7.mode=clean` (v4.4 §9.3).
+//! the cleaning run when booted with `beskar7.mode=clean` (v4.4 §9.3), or the
+//! inspect run when booted with `beskar7.mode=inspect` (v4.5 §9.4).
 //!
 //! [`run`] is the whole inspector run, composed from the already-tested modules:
 //!
@@ -32,6 +33,12 @@
 //! every eligible disk ([`crate::clean`]), reports `/cleaned` or `/clean-failed`,
 //! and powers off. It never inspects, fetches bootstrap data or writes an image.
 //!
+//! With `beskar7.mode=inspect` (v4.5 §9.4) the run brings up the network, probes,
+//! posts the report (retrying while the controller is unreachable, within
+//! `beskar7.timeout`) and powers off, also when the network or the report fails.
+//! It never calls another endpoint or touches a disk. Everything after the probe
+//! goes through the [`Host`] trait, so the tests can check which calls each mode makes.
+//!
 //! ## Secret hygiene (§9)
 //! The bearer token lives in a [`Secret`](crate::secret::Secret) (redacted in
 //! `Debug`, zeroed on drop). The fetched bootstrap **user-data is the join
@@ -50,7 +57,7 @@
 //! `mlockall` guarantee (the secret stays in RAM, never swap, and the aborting
 //! PID 1 runs nothing further).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
@@ -64,14 +71,15 @@ use crate::image::DEFAULT_MAX_IMAGE_BYTES;
 use crate::net::{self, NetError};
 use crate::oem::{self, OemError};
 use crate::probe;
-use crate::target_disk::{self, DiskError};
+use crate::report::InspectionReport;
+use crate::target_disk::{self, DiskError, TargetDisk};
 
 /// How often Phase 2 re-polls `GET /bootstrap` while the bootstrap provider is
 /// still producing the user-data (§9.2).
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Default Phase 2 poll budget when `beskar7.timeout` is unset — 30 minutes,
-/// matching the bearer token's order-of-magnitude lifetime; on expiry the host is
-/// re-driven by the controller (fresh nonce/token, §9.2).
+/// Default `beskar7.timeout`: the Phase 2 poll budget and the inspect report's
+/// retry budget. 30 minutes, matching the bearer token's order-of-magnitude
+/// lifetime; on expiry the host is re-driven by the controller (fresh nonce/token, §9.2).
 const DEFAULT_POLL_BUDGET: Duration = Duration::from_secs(30 * 60);
 
 /// Errors from a full inspector run. Variants carry only non-secret module errors
@@ -131,7 +139,7 @@ pub enum RunError {
 /// (§9.0). Otherwise it runs both phases and, on success, **does not return** (the
 /// host reboots in [`deploy::reboot_now`]). In clean mode it runs [`run_clean`]
 /// instead, which powers the host off on success. In inspect mode it runs Phase 1
-/// only and powers the host off ([`run_inspect`]).
+/// only and powers the host off ([`after_probe`]).
 pub fn run(dry_run: bool) -> Result<(), RunError> {
     if !dry_run {
         mount_pseudo_filesystems()?;
@@ -160,12 +168,10 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
         // the cmdline (for BOOTIF), so it runs after the parse and before probe.
         let net = match net::bring_up_provisioning_network(&params) {
             Ok(net) => net,
-            // An inspect run that can't reach the network ends like one whose report failed.
-            Err(e) if params.mode == BootMode::Inspect => {
-                eprintln!("beskar7-inspector: network not up, no report sent: {e}");
-                return end_inspect(Err(e.into()), dry_run, params.debug);
+            Err(e) => {
+                eprintln!("beskar7-inspector: network not up: {e}");
+                return fail_before_report(&params, dry_run, e.into());
             }
-            Err(e) => return Err(e.into()),
         };
         eprintln!(
             "beskar7-inspector: network up on {} ({}/{})",
@@ -206,14 +212,108 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
         report.set_target_disk(&t.dev_path());
     }
 
+    let client = match CallbackClient::new(&params) {
+        Ok(client) => client,
+        Err(e) => return fail_before_report(&params, dry_run, e.into()),
+    };
+    let host = LiveHost {
+        params: &params,
+        client,
+    };
+    after_probe(&params, dry_run, Probed { report, target }, &host)
+}
+
+/// What the probe found: the report and the target disk choice.
+struct Probed {
+    report: InspectionReport,
+    target: Result<TargetDisk, DiskError>,
+}
+
+/// Everything a run does after the probe that reaches outside the inspector: the
+/// callbacks, the disk writes, the power actions and the clock. A trait so the
+/// tests can record which of them each mode calls.
+trait Host {
+    fn submit_report(&self, report: &InspectionReport) -> Result<(), ClientError>;
+    fn fetch_bootstrap(&self) -> Result<Vec<u8>, ClientError>;
+    fn fetch_network_data(&self) -> Result<Option<Vec<u8>>, ClientError>;
+    fn provision_failed(&self, reason: &'static str) -> Result<(), ClientError>;
+    fn deploy(&self, target: &TargetDisk, artifacts: &OemArtifacts<'_>) -> Result<(), RunError>;
+    fn provisioned(&self) -> Result<(), ClientError>;
+    fn reboot(&self) -> DeployError;
+    fn power_off(&self) -> DeployError;
+    fn sleep(&self, d: Duration);
+    fn now(&self) -> Instant;
+}
+
+/// The real [`Host`]: the callback client, the disk and the kernel.
+struct LiveHost<'a> {
+    params: &'a BootParams,
+    client: CallbackClient,
+}
+
+impl Host for LiveHost<'_> {
+    fn submit_report(&self, report: &InspectionReport) -> Result<(), ClientError> {
+        self.client.submit_report(report)
+    }
+    fn fetch_bootstrap(&self) -> Result<Vec<u8>, ClientError> {
+        self.client.fetch_bootstrap()
+    }
+    fn fetch_network_data(&self) -> Result<Option<Vec<u8>>, ClientError> {
+        self.client.fetch_network_data()
+    }
+    fn provision_failed(&self, reason: &'static str) -> Result<(), ClientError> {
+        self.client.provision_failed(reason)
+    }
+    fn deploy(&self, target: &TargetDisk, artifacts: &OemArtifacts<'_>) -> Result<(), RunError> {
+        run_deploy_steps(target, self.params, artifacts)
+    }
+    fn provisioned(&self) -> Result<(), ClientError> {
+        self.client.provisioned()
+    }
+    fn reboot(&self) -> DeployError {
+        deploy::reboot_now()
+    }
+    fn power_off(&self) -> DeployError {
+        deploy::power_off_now()
+    }
+    fn sleep(&self, d: Duration) {
+        sleep(d)
+    }
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// A failure before any report could be sent. An inspect run still powers off
+/// ([`end_inspect`]); the other modes hand it back to `main`, which parks.
+fn fail_before_report(params: &BootParams, dry_run: bool, e: RunError) -> Result<(), RunError> {
+    if params.mode != BootMode::Inspect {
+        return Err(e);
+    }
+    end_inspect(Err(e), dry_run, deploy::power_off_now)
+}
+
+/// The run after the probe: an inspect run posts the report and powers off, a
+/// provisioning run posts the report and, unless `dry_run`, deploys and reboots.
+fn after_probe(
+    params: &BootParams,
+    dry_run: bool,
+    probed: Probed,
+    host: &impl Host,
+) -> Result<(), RunError> {
+    let Probed { report, target } = probed;
+
     if params.mode == BootMode::Inspect {
-        return run_inspect(dry_run, params.debug, || {
-            CallbackClient::new(&params)?.submit_report(&report)
-        });
+        let budget = params.timeout.unwrap_or(DEFAULT_POLL_BUDGET);
+        let result = submit_inspect_report(host, &report, budget);
+        match &result {
+            Ok(()) => eprintln!("beskar7-inspector: inspection report accepted"),
+            Err(e) => eprintln!("beskar7-inspector: inspection report not accepted: {e}"),
+        }
+        return end_inspect(result, dry_run, || host.power_off());
     }
 
-    let client = CallbackClient::new(&params)?;
-    client.submit_report(&report)?;
+    host.submit_report(&report)?;
     eprintln!("beskar7-inspector: inspection report accepted");
 
     if dry_run {
@@ -226,16 +326,18 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
     // bootstrap poll: no disk appears later (there is no hotplug window), and the
     // controller, which has the report, would otherwise wait out its deployment
     // timeout.
-    let target = require_target(target, |reason| client.provision_failed(reason))?;
+    let target = require_target(target, |reason| host.provision_failed(reason))?;
     let max_polls = poll_budget_iterations(params.timeout);
-    let user_data = Zeroizing::new(poll_bootstrap(max_polls, sleep, || {
-        client.fetch_bootstrap()
-    })?);
+    let user_data = Zeroizing::new(poll_bootstrap(
+        max_polls,
+        |d| host.sleep(d),
+        || host.fetch_bootstrap(),
+    )?);
     eprintln!("beskar7-inspector: bootstrap data received");
 
     // Fetched before the disk write, so a refusal never costs a wiped disk (§4.6).
-    let network_data = require_network_data(client.fetch_network_data(), |reason| {
-        client.provision_failed(reason)
+    let network_data = require_network_data(host.fetch_network_data(), |reason| {
+        host.provision_failed(reason)
     })?
     .map(Zeroizing::new);
     match &network_data {
@@ -255,9 +357,9 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
 
     // The destructive deploy steps. A failure is reported to the controller
     // before the existing abort/halt, like a missing disk above.
-    if let Err(e) = run_deploy_steps(&target, &params, &artifacts) {
+    if let Err(e) = host.deploy(&target, &artifacts) {
         return Err(report_provision_failure(e, |reason| {
-            client.provision_failed(reason)
+            host.provision_failed(reason)
         }));
     }
 
@@ -273,11 +375,11 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
     // As critical as the inspection POST — a retries-exhausted failure propagates
     // (as RunError::Client) rather than rebooting silently, so the controller can
     // re-drive the host.
-    client.provisioned()?;
+    host.provisioned()?;
     eprintln!("beskar7-inspector: provisioned-complete callback accepted");
 
     eprintln!("beskar7-inspector: provisioned, rebooting into the target OS");
-    Err(RunError::Deploy(deploy::reboot_now()))
+    Err(RunError::Deploy(host.reboot()))
 }
 
 /// The cleaning run (v4.4 §9.3): wipe every eligible disk, report, power off.
@@ -310,35 +412,39 @@ fn run_clean(params: &BootParams, dry_run: bool) -> Result<(), RunError> {
     Err(RunError::Deploy(deploy::power_off_now()))
 }
 
-/// The inspect run (v4.5 §9.4): post the report, then power off. It gets only the
-/// report callback, so it cannot call another endpoint or touch a disk.
-fn run_inspect(
-    dry_run: bool,
-    debug: bool,
-    submit: impl FnOnce() -> Result<(), ClientError>,
+/// Post the inspect report, starting a new round of the client's retries every
+/// [`POLL_INTERVAL`] while the controller is unreachable, until `budget`
+/// (`beskar7.timeout`) runs out (v4.5 §9.4). Any other failure, such as a `401`,
+/// ends it at once.
+fn submit_inspect_report(
+    host: &impl Host,
+    report: &InspectionReport,
+    budget: Duration,
 ) -> Result<(), RunError> {
-    let result = submit().map_err(RunError::from);
-    match &result {
-        Ok(()) => eprintln!("beskar7-inspector: inspection report accepted"),
-        Err(e) => eprintln!("beskar7-inspector: inspection report not accepted: {e}"),
+    let deadline = host.now() + budget;
+    loop {
+        match host.submit_report(report) {
+            Err(ClientError::RetriesExhausted(last)) if host.now() + POLL_INTERVAL < deadline => {
+                eprintln!("beskar7-inspector: controller not reachable yet ({last}), retrying");
+                host.sleep(POLL_INTERVAL);
+            }
+            result => return result.map_err(RunError::from),
+        }
     }
-    end_inspect(result, dry_run, debug)
 }
 
-/// End an inspect run: power off, or hand `result` back to `main` when
-/// [`powers_off_after_inspect`] says to keep the host up.
-fn end_inspect(result: Result<(), RunError>, dry_run: bool, debug: bool) -> Result<(), RunError> {
-    if !powers_off_after_inspect(&result, dry_run, debug) {
+/// End an inspect run (v4.5 §9.4): power off on success and on failure, so the
+/// host is never left running. Only `--dry-run` hands `result` back instead.
+fn end_inspect(
+    result: Result<(), RunError>,
+    dry_run: bool,
+    power_off: impl FnOnce() -> DeployError,
+) -> Result<(), RunError> {
+    if dry_run {
         return result;
     }
     eprintln!("beskar7-inspector: inspect run done, powering off");
-    Err(RunError::Deploy(deploy::power_off_now()))
-}
-
-/// An inspect run powers off on success and on failure, except in `--dry-run`, and
-/// except on a failure with `beskar7.debug`, which keeps the host up to look at.
-fn powers_off_after_inspect(result: &Result<(), RunError>, dry_run: bool, debug: bool) -> bool {
-    !dry_run && (result.is_ok() || !debug)
+    Err(RunError::Deploy(power_off()))
 }
 
 /// Report a wipe outcome: `/cleaned` only when every disk was wiped, otherwise
@@ -767,7 +873,8 @@ fn classify_poll(e: &ClientError) -> PollVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
 
     #[test]
     fn poll_budget_divides_timeout_by_interval() {
@@ -1165,42 +1272,252 @@ mod tests {
 
     // --- clean mode: /cleaned only when every disk was wiped ----------------------
 
-    #[test]
-    fn an_inspect_run_posts_the_report_once_and_nothing_else() {
-        // run_inspect gets only the report callback, so no other endpoint is reachable.
-        let mut calls = 0;
-        let result = run_inspect(true, false, || {
-            calls += 1;
+    // --- after the probe: which calls each mode makes ------------------------------
+
+    /// A call the run made to the [`Host`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Call {
+        SubmitReport,
+        FetchBootstrap,
+        FetchNetworkData,
+        ProvisionFailed,
+        Deploy,
+        Provisioned,
+        Reboot,
+        PowerOff,
+    }
+
+    /// Each report try costs this much on the fake clock, like the client's own retries.
+    const REPORT_TRY: Duration = Duration::from_secs(8);
+
+    /// A [`Host`] that records every call, succeeds at all of them, and answers the
+    /// report from `report_results` (then `Ok`). Its clock only moves on report tries
+    /// and sleeps.
+    struct FakeHost {
+        calls: RefCell<Vec<Call>>,
+        report_results: RefCell<VecDeque<Result<(), ClientError>>>,
+        start: Instant,
+        elapsed: Cell<Duration>,
+    }
+
+    impl FakeHost {
+        fn new(report_results: Vec<Result<(), ClientError>>) -> Self {
+            FakeHost {
+                calls: RefCell::new(Vec::new()),
+                report_results: RefCell::new(report_results.into()),
+                start: Instant::now(),
+                elapsed: Cell::new(Duration::ZERO),
+            }
+        }
+
+        fn record(&self, call: Call) {
+            self.calls.borrow_mut().push(call);
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.calls.borrow().clone()
+        }
+
+        fn advance(&self, d: Duration) {
+            self.elapsed.set(self.elapsed.get() + d);
+        }
+    }
+
+    impl Host for FakeHost {
+        fn submit_report(&self, _: &InspectionReport) -> Result<(), ClientError> {
+            self.record(Call::SubmitReport);
+            self.advance(REPORT_TRY);
+            self.report_results
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Ok(()))
+        }
+        fn fetch_bootstrap(&self) -> Result<Vec<u8>, ClientError> {
+            self.record(Call::FetchBootstrap);
+            Ok(b"#cloud-config".to_vec())
+        }
+        fn fetch_network_data(&self) -> Result<Option<Vec<u8>>, ClientError> {
+            self.record(Call::FetchNetworkData);
+            Ok(None)
+        }
+        fn provision_failed(&self, _: &'static str) -> Result<(), ClientError> {
+            self.record(Call::ProvisionFailed);
             Ok(())
-        });
-        assert!(result.is_ok());
-        assert_eq!(calls, 1);
+        }
+        fn deploy(&self, _: &TargetDisk, _: &OemArtifacts<'_>) -> Result<(), RunError> {
+            self.record(Call::Deploy);
+            Ok(())
+        }
+        fn provisioned(&self) -> Result<(), ClientError> {
+            self.record(Call::Provisioned);
+            Ok(())
+        }
+        fn reboot(&self) -> DeployError {
+            self.record(Call::Reboot);
+            DeployError::Reboot(nix::errno::Errno::EPERM)
+        }
+        fn power_off(&self) -> DeployError {
+            self.record(Call::PowerOff);
+            DeployError::Reboot(nix::errno::Errno::EPERM)
+        }
+        fn sleep(&self, d: Duration) {
+            self.advance(d);
+        }
+        fn now(&self) -> Instant {
+            self.start + self.elapsed.get()
+        }
+    }
+
+    const DIGEST: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    /// Boot params for `mode` (`""` for a provisioning boot), plus `extra` keys.
+    fn params(mode: &str, extra: &str) -> BootParams {
+        let mode = if mode.is_empty() {
+            String::new()
+        } else {
+            format!("beskar7.mode={mode}")
+        };
+        BootParams::parse(&format!(
+            "beskar7.api=https://h:8082 beskar7.namespace=ns beskar7.host=h beskar7.token=tok \
+             beskar7.target=https://t beskar7.target-digest={DIGEST} beskar7.provider-id=b7://ns/h \
+             beskar7.ca=Zm9v {mode} {extra}"
+        ))
+        .expect("valid cmdline")
+    }
+
+    fn probed() -> Probed {
+        Probed {
+            report: serde_json::from_str(
+                r#"{"manufacturer":"","model":"","serialNumber":"","cpus":[],"memory":[],
+                    "disks":[],"nics":[],"bootModeDetected":"UEFI","firmwareVersion":""}"#,
+            )
+            .expect("valid report"),
+            target: Ok(some_disk()),
+        }
+    }
+
+    fn unreachable() -> Result<(), ClientError> {
+        Err(ClientError::RetriesExhausted(Box::new(ClientError::Http(
+            503,
+        ))))
     }
 
     #[test]
-    fn an_unauthorized_inspect_report_is_not_retried_by_the_run() {
-        let mut calls = 0;
-        let result = run_inspect(true, false, || {
-            calls += 1;
-            Err(ClientError::Http(401))
-        });
+    fn an_inspect_run_sends_the_report_and_powers_off_and_nothing_else() {
+        let host = FakeHost::new(vec![]);
+        let result = after_probe(&params("inspect", ""), false, probed(), &host);
+        assert!(matches!(
+            result,
+            Err(RunError::Deploy(DeployError::Reboot(_)))
+        ));
+        assert_eq!(host.calls(), [Call::SubmitReport, Call::PowerOff]);
+    }
+
+    #[test]
+    fn a_provisioning_run_goes_on_to_deploy_and_reboot() {
+        // The contrast to the inspect run: the same fake sees every step here.
+        let host = FakeHost::new(vec![]);
+        let result = after_probe(&params("", ""), false, probed(), &host);
+        assert!(matches!(
+            result,
+            Err(RunError::Deploy(DeployError::Reboot(_)))
+        ));
+        assert_eq!(
+            host.calls(),
+            [
+                Call::SubmitReport,
+                Call::FetchBootstrap,
+                Call::FetchNetworkData,
+                Call::Deploy,
+                Call::Provisioned,
+                Call::Reboot,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_inspect_report_still_powers_off() {
+        // beskar7.debug changes nothing: there is no debug shell to keep the host up for.
+        for extra in ["", "beskar7.debug=true"] {
+            let host = FakeHost::new(vec![Err(ClientError::Http(401))]);
+            after_probe(&params("inspect", extra), false, probed(), &host).unwrap_err();
+            assert_eq!(
+                host.calls(),
+                [Call::SubmitReport, Call::PowerOff],
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dry_run_inspect_sends_the_report_and_stays_up() {
+        let host = FakeHost::new(vec![]);
+        after_probe(&params("inspect", ""), true, probed(), &host).expect("dry run ok");
+        assert_eq!(host.calls(), [Call::SubmitReport]);
+
+        let host = FakeHost::new(vec![Err(ClientError::Http(401))]);
+        let result = after_probe(&params("inspect", ""), true, probed(), &host);
         assert!(matches!(
             result,
             Err(RunError::Client(ClientError::Http(401)))
         ));
-        assert_eq!(calls, 1);
+        assert_eq!(host.calls(), [Call::SubmitReport]);
     }
 
     #[test]
-    fn an_inspect_run_powers_off_unless_dry_run_or_debugging_a_failure() {
-        let ok = || Ok(());
-        let failed = || Err(RunError::Client(ClientError::Http(401)));
-        assert!(powers_off_after_inspect(&ok(), false, false));
-        assert!(powers_off_after_inspect(&ok(), false, true));
-        assert!(powers_off_after_inspect(&failed(), false, false));
-        assert!(!powers_off_after_inspect(&failed(), false, true));
-        assert!(!powers_off_after_inspect(&ok(), true, false));
-        assert!(!powers_off_after_inspect(&failed(), true, false));
+    fn an_inspect_report_is_retried_while_the_controller_is_down() {
+        let host = FakeHost::new(vec![unreachable(), unreachable()]);
+        after_probe(&params("inspect", ""), false, probed(), &host).unwrap_err();
+        assert_eq!(
+            host.calls(),
+            [
+                Call::SubmitReport,
+                Call::SubmitReport,
+                Call::SubmitReport,
+                Call::PowerOff,
+            ]
+        );
+    }
+
+    #[test]
+    fn inspect_report_retries_stop_at_the_timeout() {
+        // 60 s budget, 8 s per try plus 5 s between tries: tries start at 0, 13, 26, 39 and 52.
+        let host = FakeHost::new((0..10).map(|_| unreachable()).collect());
+        let result = after_probe(
+            &params("inspect", "beskar7.timeout=60"),
+            true,
+            probed(),
+            &host,
+        );
+        assert!(matches!(
+            result,
+            Err(RunError::Client(ClientError::RetriesExhausted(_)))
+        ));
+        assert_eq!(host.calls(), [Call::SubmitReport; 5]);
+        assert!(host.elapsed.get() <= Duration::from_secs(60));
+    }
+
+    #[test]
+    fn an_unauthorized_inspect_report_is_not_retried() {
+        let host = FakeHost::new(vec![Err(ClientError::Http(401)), Ok(())]);
+        after_probe(&params("inspect", ""), true, probed(), &host).unwrap_err();
+        assert_eq!(host.calls(), [Call::SubmitReport]);
+    }
+
+    #[test]
+    fn a_failure_before_the_report_ends_a_dry_run_inspect_without_power_off() {
+        // Not dry run would power the real host off, so only the dry-run half is testable here.
+        let e = || RunError::Client(ClientError::CaEmpty);
+        let result = fail_before_report(&params("inspect", ""), true, e());
+        assert!(matches!(
+            result,
+            Err(RunError::Client(ClientError::CaEmpty))
+        ));
+        let result = fail_before_report(&params("", ""), false, e());
+        assert!(matches!(
+            result,
+            Err(RunError::Client(ClientError::CaEmpty))
+        ));
     }
 
     #[test]
