@@ -7,7 +7,7 @@
 //! breaks one of the two suites, forcing a coordinated contract bump.
 //! See `docs/inspector-contract.md` §10.
 
-use beskar7_inspector::cmdline::BootParams;
+use beskar7_inspector::cmdline::{BootMode, BootParams};
 use beskar7_inspector::report::InspectionReport;
 use beskar7_inspector::CONTRACT_VERSION;
 
@@ -24,6 +24,10 @@ const VENDORED_VERSION: &str = include_str!("../test/contract/VERSION");
 /// for a host. Its kernel cmdline carries every `beskar7.*` param the inspector must
 /// parse, including `beskar7.provider-id` (added in v4.2).
 const GOLDEN_BOOT_CMDLINE: &str = include_str!("../test/contract/golden_boot_cmdline.txt");
+
+/// The v4.5 fixture: the byte-exact `/boot` render of an inspect boot.
+const GOLDEN_INSPECT_BOOT_CMDLINE: &str =
+    include_str!("../test/contract/golden_inspect_boot_cmdline.txt");
 
 // Canonical aggregates the controller derives from the golden fixture. Kept in
 // lockstep with the constants in beskar7's controllers/inspection_contract_test.go.
@@ -46,6 +50,45 @@ fn golden_fixture_decodes_strictly() {
     assert_eq!(report.manufacturer, "Dell Inc.");
     assert_eq!(report.boot_mode_detected, "UEFI");
     assert_eq!(report.firmware_version, "2.10.2");
+}
+
+/// The four optional v4.5 fields decode from the golden report (§6).
+#[test]
+fn golden_fixture_carries_the_v4_5_fields() {
+    let report: InspectionReport = serde_json::from_str(GOLDEN).expect("decode golden");
+    assert_eq!(report.contract_version.as_deref(), Some("v4.5"));
+    assert_eq!(
+        report.system_uuid.as_deref(),
+        Some("4c4c4544-0042-3510-8051-b4c04f565431")
+    );
+    // §6.1: each one names an entry of nics[] / disks[].
+    let boot_mac = report.boot_mac_address.as_deref().expect("bootMACAddress");
+    assert!(report.nics.iter().any(|n| n.mac_address == boot_mac));
+    let target = report.target_disk.as_deref().expect("targetDisk");
+    assert!(report.disks.iter().any(|d| d.name == target));
+}
+
+/// A report without the v4.5 fields serializes to the v4.4 shape (what an older
+/// inspector sends): the fields are omitted, never sent empty (§6.1).
+#[test]
+fn a_report_without_the_v4_5_fields_omits_them() {
+    let mut report: InspectionReport = serde_json::from_str(GOLDEN).expect("decode golden");
+    report.contract_version = None;
+    report.system_uuid = None;
+    report.boot_mac_address = None;
+    report.target_disk = None;
+    let json = serde_json::to_value(&report).expect("serialize");
+    let mut golden: serde_json::Value = serde_json::from_str(GOLDEN).expect("golden");
+    let golden = golden.as_object_mut().expect("object");
+    for key in [
+        "contractVersion",
+        "systemUUID",
+        "bootMACAddress",
+        "targetDisk",
+    ] {
+        golden.remove(key);
+    }
+    assert_eq!(json, serde_json::Value::Object(golden.clone()));
 }
 
 /// Lossless round-trip: re-serializing the decoded report reproduces the golden
@@ -146,4 +189,21 @@ fn golden_boot_cmdline_provider_id_parses() {
     // above is not passing on a partially-parsed line.
     assert_eq!(params.namespace, "contract-test");
     assert_eq!(params.host, "host-01");
+}
+
+/// The v4.5 inspect render parses as inspect mode, without a claim's parameters (§5).
+#[test]
+fn golden_inspect_boot_cmdline_parses_as_inspect_mode() {
+    let kernel_line = GOLDEN_INSPECT_BOOT_CMDLINE
+        .lines()
+        .find(|l| l.trim_start().starts_with("kernel "))
+        .expect("golden inspect boot script has a kernel line");
+    let params = BootParams::parse(kernel_line).expect("golden inspect cmdline parses");
+    assert_eq!(params.mode, BootMode::Inspect);
+    assert_eq!(params.namespace, "contract-test");
+    assert_eq!(params.host, "host-01");
+    assert!(params.target.is_empty());
+    assert!(params.target_digest.is_empty());
+    assert!(params.provider_id.is_empty());
+    assert_eq!(params.disk, None);
 }
