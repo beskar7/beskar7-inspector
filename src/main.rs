@@ -2,9 +2,10 @@
 //!
 //! A thin wrapper over [`beskar7_inspector::run`]: it parses the `--dry-run`
 //! flag and runs the two-phase enroll/provision pipeline (contract §9), or the
-//! cleaning run on `beskar7.mode=clean` (v4.4 §9.3). On the production path a
-//! successful run does not return (the host reboots into the provisioned OS, or
-//! powers off after a wipe); on failure, since a returning PID 1 panics the
+//! cleaning run on `beskar7.mode=clean` (v4.4 §9.3), or the inspect run on
+//! `beskar7.mode=inspect` (v4.5 §9.4). On the production path a successful run
+//! does not return (the host reboots into the provisioned OS, or powers off after
+//! a wipe or an inspect run); on failure, since a returning PID 1 panics the
 //! kernel, this logs the (non-secret) error and parks the process so the
 //! controller's timeout re-drives the host (fresh nonce/token, §9.2), or holds a
 //! failed cleaning run until the operator acts.

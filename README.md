@@ -71,7 +71,7 @@ docker cp $cid:/vmlinuz . && docker cp $cid:/initrd.img . && docker rm $cid
 
 Building from source is still supported — see [Build, test, lint](#build-test-lint).
 
-## How it works (contract v4.4)
+## How it works (contract v4.5)
 
 Beskar7 renders a per-host iPXE script that boots this image with the `beskar7.*`
 parameters on the kernel cmdline. The inspector then runs two phases:
@@ -133,6 +133,23 @@ controller holds the host until the operator acts. It never inspects, fetches
 bootstrap data or writes an image. The wipe only runs as PID 1; `--dry-run`
 lists what it would wipe and touches nothing.
 
+**Inspect mode** (`beskar7.mode=inspect`, v4.5): to onboard a host before any
+claim, the controller boots the inspector with only the callback parameters. It
+brings up the network (DHCP), probes the hardware, picks the disk a claim without
+a pin would write (but never writes it), `POST`s the report and powers off. No
+eligible disk is not a failure. If the network doesn't come up or the report is
+not accepted, it also powers off. While the controller can't be reached it keeps
+retrying the report within `beskar7.timeout` (30 minutes by default). A boot
+whose cmdline can't be parsed parks, since the inspector can't tell it's an
+inspect boot. Two different `beskar7.mode` values on one cmdline are refused. It never
+calls any other endpoint, fetches an image, or touches a disk, the ESP or the UEFI
+boot entries.
+
+Every report (both modes) also carries the optional v4.5 fields
+`contractVersion`, `systemUUID` (SMBIOS Type 1), `bootMACAddress` (the NIC the
+inspector brought up) and `targetDisk` (the selected disk). A value the inspector
+can't determine is left out.
+
 ```
 power on → PXE → controller-rendered iPXE → inspector
               Phase 1: probe → POST report (202)
@@ -145,7 +162,7 @@ The wire contract — endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior — is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v4.4** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v4.5** (`CONTRACT_VERSION` in `src/lib.rs`).
 
 ## Hardware support
 
@@ -258,8 +275,8 @@ firmware they declare, and the mountpoints it needs), and
 takes the kernel from Alpine's `linux-lts`. An operator serves these two files to
 the boot infrastructure the controller's iPXE script points at.
 
-> **Status:** the inspector is feature-complete against contract v4.4 (incl. the
-> provisioning-complete and provision-failed callbacks and clean mode) and fully unit- and
+> **Status:** the inspector is feature-complete against contract v4.5 (incl. the
+> provisioning-complete and provision-failed callbacks, clean mode and inspect mode) and fully unit- and
 > contract-tested. `make test-vm` smoke-boots the image in QEMU (Phase 1 only —
 > without a live callback the run stops after cmdline parsing).
 > End-to-end boot (PXE → inspect → provision

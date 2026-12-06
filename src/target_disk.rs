@@ -104,8 +104,14 @@ pub struct TargetDisk {
 impl TargetDisk {
     /// The `/dev` node to open for the whole-disk write (§9.1 step 5.1).
     pub fn dev_path(&self) -> String {
-        format!("/dev/{}", self.kname)
+        dev_node(&self.kname)
     }
+}
+
+/// The `/dev` node of a kernel block device name. The report's `disks[].name` uses
+/// it too, so `targetDisk` always matches one of them (v4.5 §6.1).
+pub fn dev_node(kname: &str) -> String {
+    format!("/dev/{kname}")
 }
 
 /// Why a disk could not be used. All variants carry only non-secret device names
@@ -605,6 +611,23 @@ mod tests {
             .map(|d| d.kname)
             .collect();
         assert_eq!(names, ["sda", "sdb"]);
+    }
+
+    #[test]
+    fn every_eligible_disk_is_listed_in_the_report_under_its_dev_path() {
+        // targetDisk must match one of disks[].name (v4.5 §6.1).
+        let s = Scratch::new("dev-path-in-report");
+        write_disk(s.path(), "sda", 100, false, false);
+        write_disk(s.path(), "nvme0n1", 480, false, false);
+        let listed: Vec<_> = crate::probe::disk::collect_from(s.path())
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        let eligible = eligible_disks(s.path(), &no_ramdisk());
+        assert_eq!(eligible.len(), 2);
+        for disk in eligible {
+            assert!(listed.contains(&disk.dev_path()), "{}", disk.dev_path());
+        }
     }
 
     #[test]
