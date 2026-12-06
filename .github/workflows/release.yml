@@ -213,7 +213,7 @@ jobs:
 
       # Sign by DIGEST (tags are mutable; digests are not). Keyless OIDC — no key
       # to manage. Verify with:
-      #   cosign verify ghcr.io/beskar7/beskar7-inspector:contract-v4.4 \
+      #   cosign verify ghcr.io/beskar7/beskar7-inspector:contract-v4.5 \
       #     --certificate-identity-regexp '^https://github.com/beskar7/beskar7-inspector/\.github/workflows/release\.yml@refs/tags/.*$' \
       #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - name: Sign image (keyless)
