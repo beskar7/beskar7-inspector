@@ -7,7 +7,12 @@
 //! breaks one of the two suites, forcing a coordinated contract bump.
 //! See `docs/inspector-contract.md` §10.
 
-use beskar7_inspector::cmdline::{BootMode, BootParams};
+use beskar7_inspector::cmdline::{BootMode, BootParams, ImageLayout};
+use beskar7_inspector::config_drive::{
+    self, BASIC_DATA_TYPE_GUID, CONFIG_DRIVE_ALIGN_BYTES, CONFIG_DRIVE_LABEL,
+    CONFIG_DRIVE_MIN_BYTES, META_DATA_FILENAME, NETWORK_CONFIG_FILENAME, USER_DATA_FILENAME,
+};
+use beskar7_inspector::esp::guid_string;
 use beskar7_inspector::report::InspectionReport;
 use beskar7_inspector::CONTRACT_VERSION;
 
@@ -28,6 +33,16 @@ const GOLDEN_BOOT_CMDLINE: &str = include_str!("../test/contract/golden_boot_cmd
 /// The v4.5 fixture: the byte-exact `/boot` render of an inspect boot.
 const GOLDEN_INSPECT_BOOT_CMDLINE: &str =
     include_str!("../test/contract/golden_inspect_boot_cmdline.txt");
+
+/// The v5 fixture: the byte-exact `/boot` render of a `Generic` machine.
+const GOLDEN_GENERIC_BOOT_CMDLINE: &str =
+    include_str!("../test/contract/golden_generic_boot_cmdline.txt");
+
+/// The v5 fixture: the `CIDATA` config drive the inspector writes for `Generic`.
+const GOLDEN_CONFIG_DRIVE_ARTIFACT: &str =
+    include_str!("../test/contract/golden_config_drive_artifact.json");
+
+const MIB: u64 = 1 << 20;
 
 // Canonical aggregates the controller derives from the golden fixture. Kept in
 // lockstep with the constants in beskar7's controllers/inspection_contract_test.go.
@@ -206,4 +221,82 @@ fn golden_inspect_boot_cmdline_parses_as_inspect_mode() {
     assert!(params.target_digest.is_empty());
     assert!(params.provider_id.is_empty());
     assert_eq!(params.disk, None);
+}
+
+/// The v5 `Generic` render parses into the config drive layout with its hostname (§5).
+#[test]
+fn golden_generic_boot_cmdline_parses_as_the_generic_layout() {
+    let kernel_line = GOLDEN_GENERIC_BOOT_CMDLINE
+        .lines()
+        .find(|l| l.trim_start().starts_with("kernel "))
+        .expect("golden generic boot script has a kernel line");
+    let params = BootParams::parse(kernel_line).expect("golden generic cmdline parses");
+    assert_eq!(params.mode, BootMode::Provision);
+    assert_eq!(
+        params.layout,
+        ImageLayout::Generic {
+            hostname: "machine-01".into()
+        }
+    );
+    assert_eq!(params.provider_id, "b7://contract-test/host-01");
+}
+
+/// The Kairos render still parses to the `COS_OEM` layout (§5: absent means `kairos`).
+#[test]
+fn golden_boot_cmdline_is_the_kairos_layout() {
+    let kernel_line = GOLDEN_BOOT_CMDLINE
+        .lines()
+        .find(|l| l.trim_start().starts_with("kernel "))
+        .expect("golden boot script has a kernel line");
+    let params = BootParams::parse(kernel_line).expect("golden kernel cmdline parses");
+    assert_eq!(params.layout, ImageLayout::Kairos);
+}
+
+/// What the inspector writes for `Generic` is what the config drive fixture pins (§9.5).
+#[test]
+fn config_drive_matches_the_golden_artifact() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(GOLDEN_CONFIG_DRIVE_ARTIFACT).expect("decode config drive fixture");
+
+    let provider_id = format!(
+        "b7://{}/{}",
+        fixture["namespace"].as_str().unwrap(),
+        fixture["host"].as_str().unwrap()
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&config_drive::meta_data(
+        &provider_id,
+        fixture["machine"].as_str().unwrap(),
+    ))
+    .expect("meta-data is JSON, so YAML");
+    assert_eq!(meta, fixture["files"]["metaData"]["content"]);
+
+    let part = &fixture["partition"];
+    assert_eq!(part["label"], CONFIG_DRIVE_LABEL);
+    assert_eq!(part["gptName"], CONFIG_DRIVE_LABEL);
+    assert_eq!(part["filesystem"], "vfat");
+    assert_eq!(part["placement"], "end");
+    assert_eq!(
+        part["sizeMiB"].as_u64().unwrap() * MIB,
+        CONFIG_DRIVE_MIN_BYTES
+    );
+    assert!(
+        CONFIG_DRIVE_MIN_BYTES + CONFIG_DRIVE_ALIGN_BYTES
+            <= part["maxSizeMiB"].as_u64().unwrap() * MIB
+    );
+    assert_eq!(
+        part["alignmentMiB"].as_u64().unwrap() * MIB,
+        CONFIG_DRIVE_ALIGN_BYTES
+    );
+    assert_eq!(
+        part["gptType"].as_str().unwrap().to_lowercase(),
+        guid_string(&BASIC_DATA_TYPE_GUID)
+    );
+
+    let files = &fixture["files"];
+    assert_eq!(files["userData"]["path"], format!("/{USER_DATA_FILENAME}"));
+    assert_eq!(files["metaData"]["path"], format!("/{META_DATA_FILENAME}"));
+    assert_eq!(
+        files["networkConfig"]["path"],
+        format!("/{NETWORK_CONFIG_FILENAME}")
+    );
 }

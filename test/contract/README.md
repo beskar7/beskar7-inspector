@@ -1,4 +1,4 @@
-# Contract fixtures (vendored, contract `v4.6`)
+# Contract fixtures (vendored, contract `v5`)
 
 These files are **byte-copies** of the canonical wire-contract fixtures in the
 [beskar7](https://github.com/beskar7/beskar7) repo
@@ -8,13 +8,15 @@ pins the immutable beskar7 git tag they were taken from.
 
 | File | What it is |
 |---|---|
-| `VERSION` | the one-line contract version marker (`v4.6`); the Rust `CONTRACT_VERSION` must equal its trimmed value |
-| `CONTRACT_REF` | the pinned beskar7 tag (`contract/v4.6`) the copies were taken from, the ref the CI drift job fetches |
+| `VERSION` | the one-line contract version marker (`v5`); the Rust `CONTRACT_VERSION` must equal its trimmed value |
+| `CONTRACT_REF` | the pinned beskar7 tag (`contract/v5`) the copies were taken from, the ref the CI drift job fetches |
 | `golden_inspection_report.json` | the inspection-report POST body the inspector produces (§6) |
 | `golden_boot_cmdline.txt` | the byte-exact iPXE `/boot` render, incl. `beskar7.provider-id` (v4.2 deploy-path, §5/§9.1) |
 | `golden_provider_id_artifact.json` | descriptor of the `/oem/beskar7/provider-id` `COS_OEM` artifact the inspector writes (v4.2, §9.1 5.4) |
 | `golden_inspect_boot_cmdline.txt` | the byte-exact iPXE `/boot` render of an inspect boot, without a claim's parameters (v4.5, §5/§9.4) |
 | `golden_network_data_artifact.json` | the `/network-data` endpoint (path, cap, `200`/`404`/`409`) and the `/oem/beskar7/network-data` `COS_OEM` artifact the inspector writes (v4.3, §4.6, §9.1 5.4) |
+| `golden_generic_boot_cmdline.txt` | the byte-exact iPXE `/boot` render of a `Generic` machine, with `beskar7.layout=generic beskar7.hostname` (v5, §5) |
+| `golden_config_drive_artifact.json` | descriptor of the `CIDATA` config drive the inspector adds for `Generic` (placement, size, types, files, `meta-data`) (v5, §9.5) |
 
 ## Dual-repo anti-drift (Option D)
 
