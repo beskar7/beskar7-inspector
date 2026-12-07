@@ -16,7 +16,7 @@
 # manual digest bump (see .github/dependabot.yml). The tag was `rust:alpine`,
 # which floats across Rust releases as well as Alpine ones — naming the version
 # keeps a toolchain bump a reviewable change rather than a digest bump.
-FROM rust:1.100-alpine3.24@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build
+FROM rust:1.100-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS build
 # ring (pulled in by rustls) builds its asm with a C toolchain + make/perl.
 RUN apk add --no-cache musl-dev gcc make perl
 WORKDIR /src
