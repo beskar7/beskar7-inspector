@@ -320,18 +320,36 @@ jobs:
           } > release-notes.md
           cat release-notes.md
 
+      # The generated notes compare against the latest stable release, so an rc
+      # and its final release both list every PR since the previous stable one.
+      - name: Find the previous stable release
+        id: prev
+        if: ${{ github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="$(gh release view -R "${GITHUB_REPOSITORY}" --json tagName -q .tagName || true)"
+          if [ "$tag" = "${{ steps.ver.outputs.version }}" ]; then tag=""; fi
+          echo "Previous stable release: ${tag:-none, GitHub picks the base}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         if: ${{ github.event_name == 'push' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREV_TAG: ${{ steps.prev.outputs.tag }}
         run: |
           set -euo pipefail
           ver="${{ steps.ver.outputs.version }}"
           prerelease=""
           case "$ver" in *-*) prerelease="--prerelease";; esac
+          # Appends "What's Changed" with each PR's author, so the release lists its contributors.
+          notes_start=()
+          if [ -n "$PREV_TAG" ]; then notes_start=(--notes-start-tag "$PREV_TAG"); fi
           gh release create "$ver" \
             --title "$ver (contract ${CONTRACT_VERSION})" \
             --notes-file release-notes.md \
+            --generate-notes "${notes_start[@]}" \
             $prerelease \
             dist/vmlinuz dist/initrd.img dist/sha256sums.txt dist/contract-version.txt \
             dist/sha256sums.txt.cosign.bundle \
