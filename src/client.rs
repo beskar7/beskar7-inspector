@@ -38,19 +38,21 @@
 //! The crypto provider is pinned to `ring` (see `Cargo.toml`).
 //!
 //! ## Secret hygiene (§9)
-//! This module never logs. The bearer token lives only in the `Authorization`
-//! header it builds at the point of use, and the bootstrap and network data bytes
-//! are returned to the caller without ever being formatted. Error values carry only status codes
+//! Log lines name a request by its method and route only ([`REQ_INSPECTION`] and
+//! friends), never its URL, headers or body. The bearer token lives only in the
+//! `Authorization` header it builds at the point of use, and the bootstrap and
+//! network data bytes are returned to the caller without ever being formatted. Error values carry only status codes
 //! and transport-error *kinds* (never URLs, headers, or bodies), so a logged
 //! `ClientError` cannot leak the token or the user-data.
 
 use std::io::Read;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::RootCertStore;
 
 use crate::cmdline::BootParams;
+use crate::logger::TARGET_CALLBACK;
 use crate::report::InspectionReport;
 use crate::secret::Secret;
 
@@ -85,6 +87,15 @@ const STATUS_NETWORK_DATA_REFUSED: u16 = 409;
 const PROVISIONED_BODY: &[u8] = br#"{"status":"provisioned"}"#;
 /// The fixed, advisory body of the cleaning-complete callback (v4.4 §4.7).
 const CLEANED_BODY: &[u8] = br#"{"status":"cleaned"}"#;
+
+// Each request as it appears in a log line: method and route, nothing per-host.
+const REQ_INSPECTION: &str = "POST /inspection";
+const REQ_BOOTSTRAP: &str = "GET /bootstrap";
+const REQ_NETWORK_DATA: &str = "GET /network-data";
+const REQ_PROVISIONED: &str = "POST /provisioned";
+const REQ_PROVISION_FAILED: &str = "POST /provision-failed";
+const REQ_CLEANED: &str = "POST /cleaned";
+const REQ_CLEAN_FAILED: &str = "POST /clean-failed";
 
 /// Errors from the callback client. Variants deliberately carry no URLs, headers,
 /// or bodies — only status codes and transport-error kinds — so logging a
@@ -187,13 +198,15 @@ impl CallbackClient {
     pub fn submit_report(&self, report: &InspectionReport) -> Result<(), ClientError> {
         let body = serde_json::to_vec(report).map_err(|_| ClientError::Serialize)?;
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, sleep, |_| {
+        run_with_retries(MAX_ATTEMPTS, wait_and_log(REQ_INSPECTION), |_| {
+            let started = Instant::now();
             let result = self
                 .agent
                 .post(&self.inspection_url)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/json")
                 .send(&body[..]);
+            log_attempt(REQ_INSPECTION, &result, started);
             match classify_status(result) {
                 Ok(_resp) => Attempt::Done(()),
                 Err(verdict) => verdict.into_attempt(),
@@ -205,12 +218,14 @@ impl CallbackClient {
     /// bytes may contain cluster join secrets and MUST NOT be logged (§9).
     pub fn fetch_bootstrap(&self) -> Result<Vec<u8>, ClientError> {
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, sleep, |_| {
+        run_with_retries(MAX_ATTEMPTS, wait_and_log(REQ_BOOTSTRAP), |_| {
+            let started = Instant::now();
             let result = self
                 .agent
                 .get(&self.bootstrap_url)
                 .header("Authorization", &auth)
                 .call();
+            log_attempt(REQ_BOOTSTRAP, &result, started);
             match classify_status(result) {
                 Ok(resp) => {
                     match read_capped(resp, MAX_BOOTSTRAP_BYTES, ClientError::BootstrapTooLarge) {
@@ -235,12 +250,14 @@ impl CallbackClient {
     /// callbacks. The bytes are never logged.
     pub fn fetch_network_data(&self) -> Result<Option<Vec<u8>>, ClientError> {
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, sleep, |_| {
+        run_with_retries(MAX_ATTEMPTS, wait_and_log(REQ_NETWORK_DATA), |_| {
+            let started = Instant::now();
             let result = self
                 .agent
                 .get(&self.network_data_url)
                 .header("Authorization", &auth)
                 .call();
+            log_attempt(REQ_NETWORK_DATA, &result, started);
             if let Some(attempt) = result
                 .as_ref()
                 .ok()
@@ -271,30 +288,33 @@ impl CallbackClient {
     /// [`PROVISIONED_BODY`], the same bearer, 202 (any 2xx) treated as success,
     /// transient transport/5xx failures retried with backoff.
     pub fn provisioned(&self) -> Result<(), ClientError> {
-        self.post_json(&self.provisioned_url, PROVISIONED_BODY)
+        self.post_json(REQ_PROVISIONED, &self.provisioned_url, PROVISIONED_BODY)
     }
 
     /// POST the cleaning-complete callback once every disk is wiped (v4.4 §4.7).
     pub fn cleaned(&self) -> Result<(), ClientError> {
-        self.post_json(&self.cleaned_url, CLEANED_BODY)
+        self.post_json(REQ_CLEANED, &self.cleaned_url, CLEANED_BODY)
     }
 
     /// POST the cleaning-failed callback with a short, secret-free reason (v4.4 §4.8).
     pub fn clean_failed(&self, reason: &str) -> Result<(), ClientError> {
         let body = provision_failed_body(reason)?;
-        self.post_json(&self.clean_failed_url, &body)
+        self.post_json(REQ_CLEAN_FAILED, &self.clean_failed_url, &body)
     }
 
     /// POST `body` with the bearer; any 2xx is success, transient failures are retried.
-    fn post_json(&self, url: &str, body: &[u8]) -> Result<(), ClientError> {
+    /// `request` names it in log lines.
+    fn post_json(&self, request: &'static str, url: &str, body: &[u8]) -> Result<(), ClientError> {
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, sleep, |_| {
+        run_with_retries(MAX_ATTEMPTS, wait_and_log(request), |_| {
+            let started = Instant::now();
             let result = self
                 .agent
                 .post(url)
                 .header("Authorization", &auth)
                 .header("Content-Type", "application/json")
                 .send(body);
+            log_attempt(request, &result, started);
             match classify_status(result) {
                 Ok(_resp) => Attempt::Done(()),
                 Err(verdict) => verdict.into_attempt(),
@@ -313,7 +333,7 @@ impl CallbackClient {
     /// data (§9).
     pub fn provision_failed(&self, reason: &str) -> Result<(), ClientError> {
         let body = provision_failed_body(reason)?;
-        self.post_json(&self.provision_failed_url, &body)
+        self.post_json(REQ_PROVISION_FAILED, &self.provision_failed_url, &body)
     }
 
     /// The `Authorization` header value. Built only here, at the point of use —
@@ -449,10 +469,60 @@ fn backoff(attempt: u32) -> Duration {
         .min(BACKOFF_CAP)
 }
 
-/// The production sleeper used by [`run_with_retries`]; isolated so tests inject a
-/// no-op and assert backoff scheduling without real waits.
+/// The production sleeper used by [`wait_and_log`].
 fn sleep(d: Duration) {
     std::thread::sleep(d);
+}
+
+/// A failed attempt that [`run_with_retries`] is about to retry.
+struct RetryWait<'a> {
+    /// The 0-based attempt that failed.
+    attempt: u32,
+    max_attempts: u32,
+    error: &'a ClientError,
+    backoff: Duration,
+}
+
+/// The production wait for [`run_with_retries`]: log the retry, then sleep.
+fn wait_and_log(request: &'static str) -> impl FnMut(&RetryWait<'_>) {
+    move |w| {
+        log::warn!(target: TARGET_CALLBACK, "{}", retry_line(request, w));
+        sleep(w.backoff);
+    }
+}
+
+/// The console line for a retry, e.g. `GET /bootstrap failed (callback returned
+/// HTTP 503), attempt 2/5 in 0.5s`. Built from the request label and the error
+/// only, so it cannot carry the token or a body.
+fn retry_line(request: &str, w: &RetryWait<'_>) -> String {
+    format!(
+        "{request} failed ({}), attempt {}/{} in {:.1}s",
+        w.error,
+        w.attempt + 2,
+        w.max_attempts,
+        w.backoff.as_secs_f64()
+    )
+}
+
+/// Debug line for one attempt: the status or the transport error kind, and how long it took.
+fn log_attempt(
+    request: &str,
+    result: &Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    started: Instant,
+) {
+    let ms = started.elapsed().as_millis();
+    match result {
+        Ok(resp) => log::debug!(
+            target: TARGET_CALLBACK,
+            "{request} -> {} ({ms} ms)",
+            resp.status().as_u16()
+        ),
+        Err(e) => log::debug!(
+            target: TARGET_CALLBACK,
+            "{request} -> {} ({ms} ms)",
+            transport_kind(e)
+        ),
+    }
 }
 
 /// The outcome of one attempt inside [`run_with_retries`].
@@ -465,27 +535,31 @@ enum Attempt<T> {
     Fatal(ClientError),
 }
 
-/// Run `attempt` up to `max_attempts` times, sleeping [`backoff`] between retries
-/// (via the injected `sleep`). Pure orchestration over the [`Attempt`] verdicts —
-/// no network knowledge — so the retry logic is unit-tested with scripted
-/// outcomes and a no-op sleeper.
+/// Run `attempt` up to `max_attempts` times, calling the injected `wait` (which
+/// logs and sleeps [`backoff`] in production) between retries. Pure orchestration
+/// over the [`Attempt`] verdicts, with no network knowledge, so the retry logic is
+/// unit-tested with scripted outcomes and a no-op wait.
 fn run_with_retries<T>(
     max_attempts: u32,
-    mut sleep: impl FnMut(Duration),
+    mut wait: impl FnMut(&RetryWait<'_>),
     mut attempt: impl FnMut(u32) -> Attempt<T>,
 ) -> Result<T, ClientError> {
     let mut last: Option<ClientError> = None;
     for n in 0..max_attempts {
-        match attempt(n) {
+        let err = match attempt(n) {
             Attempt::Done(value) => return Ok(value),
             Attempt::Fatal(err) => return Err(err),
-            Attempt::Retry(err) => {
-                last = Some(err);
-                if n + 1 < max_attempts {
-                    sleep(backoff(n));
-                }
-            }
+            Attempt::Retry(err) => err,
+        };
+        if n + 1 < max_attempts {
+            wait(&RetryWait {
+                attempt: n,
+                max_attempts,
+                error: &err,
+                backoff: backoff(n),
+            });
         }
+        last = Some(err);
     }
     Err(ClientError::RetriesExhausted(Box::new(
         last.unwrap_or(ClientError::Body),
@@ -847,6 +921,41 @@ mod tests {
         }
         assert_eq!(calls.get(), 3); // all attempts used
         assert_eq!(sleeps.get(), 2); // no sleep after the final attempt
+    }
+
+    #[test]
+    fn wait_gets_each_failed_attempt_with_its_backoff() {
+        let mut seen = Vec::new();
+        let _: Result<(), _> = run_with_retries(
+            3,
+            |w| seen.push((w.attempt, w.max_attempts, w.backoff, w.error.to_string())),
+            |_n| Attempt::Retry(ClientError::Http(503)),
+        );
+        assert_eq!(
+            seen,
+            vec![
+                (0, 3, backoff(0), "callback returned HTTP 503".to_string()),
+                (1, 3, backoff(1), "callback returned HTTP 503".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn retry_line_names_the_request_and_the_next_attempt() {
+        let error = ClientError::Transport("connection failed".into());
+        let line = retry_line(
+            REQ_BOOTSTRAP,
+            &RetryWait {
+                attempt: 0,
+                max_attempts: MAX_ATTEMPTS,
+                error: &error,
+                backoff: BACKOFF_BASE,
+            },
+        );
+        assert_eq!(
+            line,
+            "GET /bootstrap failed (network transport error: connection failed), attempt 2/5 in 0.5s"
+        );
     }
 
     /// Pins which fetch path may skip TLS verification. The controller callback

@@ -98,6 +98,7 @@ use nix::sys::stat::{makedev, mknod, Mode, SFlag};
 
 use crate::esp::EspPartition;
 use crate::image::{ImageError, ImageFetcher, Sha256Digest};
+use crate::logger::TARGET_IMAGE;
 use crate::oem::OemPartition;
 use crate::target_disk::TargetDisk;
 
@@ -415,9 +416,12 @@ pub fn write_image(
         })?;
     verify_node_identity(&file, &path, &target.dev_number)?;
 
+    log::info!(target: TARGET_IMAGE, "writing to {path}");
     let fetcher = ImageFetcher::new();
     let written = fetcher.fetch_to(image_url, &digest, cap, &mut file)?;
+    log::info!(target: TARGET_IMAGE, "flushing {path}");
     file.sync_all().map_err(DeployError::Sync)?;
+    log::info!(target: TARGET_IMAGE, "{path} synced");
     Ok(written)
 }
 

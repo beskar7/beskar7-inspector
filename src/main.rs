@@ -12,12 +12,16 @@
 
 use std::time::Duration;
 
+use beskar7_inspector::logger::{self, TARGET_BOOT};
 use beskar7_inspector::{run, CONTRACT_VERSION};
 
 fn main() {
+    logger::init_early();
     let dry_run = std::env::args().skip(1).any(|a| a == "--dry-run");
-    eprintln!(
-        "beskar7-inspector (contract {CONTRACT_VERSION}){}",
+    log::info!(
+        target: TARGET_BOOT,
+        "beskar7-inspector {} (contract {CONTRACT_VERSION}){}",
+        env!("CARGO_PKG_VERSION"),
         if dry_run { " --dry-run" } else { "" }
     );
 
@@ -26,10 +30,11 @@ fn main() {
         Ok(()) => {}
         Err(e) => {
             // RunError carries no secrets (§9) — safe to log in full.
-            eprintln!("beskar7-inspector: run failed: {e}");
+            log::error!(target: TARGET_BOOT, "run failed: {e}");
             if dry_run {
                 std::process::exit(1);
             }
+            log::info!(target: TARGET_BOOT, "parked, waiting for the controller");
             // PID 1 must not exit (the kernel panics if init dies). Park so the
             // controller observes a provisioning timeout and re-drives the host.
             park();

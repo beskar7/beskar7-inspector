@@ -15,6 +15,7 @@ pub mod deploy;
 pub mod efiboot;
 pub mod esp;
 pub mod image;
+pub mod logger;
 pub mod modules;
 pub mod net;
 pub mod oem;

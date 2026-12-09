@@ -57,6 +57,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use crate::logger::{format_bytes, TARGET_DISK};
 use crate::probe::read_trimmed;
 
 /// Kernel whole-block-device directory: one subdirectory per whole disk
@@ -341,7 +342,21 @@ fn auto_select(
 ) -> Result<TargetDisk, DiskError> {
     candidates
         .iter()
-        .filter(|c| classify(c, min_bytes, ramdisk).is_ok())
+        .filter(|c| match classify(c, min_bytes, ramdisk) {
+            Ok(()) => {
+                log::debug!(
+                    target: TARGET_DISK,
+                    "candidate {} ({}) eligible",
+                    c.kname,
+                    format_bytes(c.size_bytes)
+                );
+                true
+            }
+            Err(reason) => {
+                log::debug!(target: TARGET_DISK, "candidate {} skipped: {reason}", c.kname);
+                false
+            }
+        })
         .min_by_key(|c| c.size_bytes)
         .map(Candidate::target)
         .ok_or(DiskError::NoEligibleDisk)

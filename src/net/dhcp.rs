@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::libc;
 
-use super::{mask_to_prefix_len, NetError};
+use super::{mac_string, mask_to_prefix_len, NetError};
+use crate::logger::TARGET_NETWORK;
 
 /// BOOTP `op`: a client request.
 const OP_REQUEST: u8 = 1;
@@ -70,27 +71,60 @@ pub struct Lease {
 pub fn acquire(iface: &str, mac: [u8; 6]) -> Result<Lease, NetError> {
     let sock = Socket::open_dhcp(iface)?;
     let xid = random_xid();
+    log::info!(target: TARGET_NETWORK, "DHCP on {iface} ({})", mac_string(mac));
 
-    for _ in 0..MAX_ROUNDS {
+    for round in 1..=MAX_ROUNDS {
+        log::debug!(target: TARGET_NETWORK, "{iface}: DHCPDISCOVER (round {round}/{MAX_ROUNDS})");
         sock.send_broadcast(&build_packet(DHCP_DISCOVER, xid, mac, None, None))?;
         let Some(offer) = sock.recv_reply(xid, DHCP_OFFER)? else {
-            continue; // timed out waiting for an OFFER; retry the round
+            log::info!(
+                target: TARGET_NETWORK,
+                "no DHCP offer on {iface} yet (round {round}/{MAX_ROUNDS})"
+            );
+            continue;
         };
+        log::debug!(
+            target: TARGET_NETWORK,
+            "{iface}: DHCPOFFER {} from {}",
+            offer.yiaddr,
+            server_name(offer.server_id)
+        );
 
         let request = build_packet(DHCP_REQUEST, xid, mac, Some(offer.yiaddr), offer.server_id);
+        log::debug!(target: TARGET_NETWORK, "{iface}: DHCPREQUEST {}", offer.yiaddr);
         sock.send_broadcast(&request)?;
         let Some(ack) = sock.recv_reply(xid, DHCP_ACK)? else {
-            continue; // OFFER but no ACK; retry the round
+            log::info!(
+                target: TARGET_NETWORK,
+                "DHCP offer on {iface} but no ack (round {round}/{MAX_ROUNDS})"
+            );
+            continue;
         };
 
-        return Ok(Lease {
+        let lease = Lease {
             ip: ack.yiaddr,
             prefix_len: ack.mask.map(mask_to_prefix_len).unwrap_or(24),
             gateway: ack.router,
             dns: ack.dns,
-        });
+        };
+        log::info!(
+            target: TARGET_NETWORK,
+            "DHCP lease {}/{} on {iface} from {}, gateway {}, {} DNS servers",
+            lease.ip,
+            lease.prefix_len,
+            server_name(ack.server_id),
+            lease.gateway.map_or_else(|| "none".to_string(), |gw| gw.to_string()),
+            lease.dns.len()
+        );
+        return Ok(lease);
     }
+    log::warn!(target: TARGET_NETWORK, "DHCP on {iface} timed out after {MAX_ROUNDS} rounds");
     Err(NetError::DhcpTimeout)
+}
+
+/// The DHCP server id (option 54) for a log line.
+fn server_name(server_id: Option<Ipv4Addr>) -> String {
+    server_id.map_or_else(|| "an unnamed server".to_string(), |ip| ip.to_string())
 }
 
 /// Build a DHCP client packet (DISCOVER or REQUEST). Pure; unit-tested.

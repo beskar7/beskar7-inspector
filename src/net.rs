@@ -62,11 +62,14 @@ use std::path::Path;
 use nix::errno::Errno;
 
 use crate::cmdline::BootParams;
+use crate::logger::TARGET_NETWORK;
 use crate::probe::read_trimmed;
 use dhcp::Lease;
 
 /// `/sys/class/net` — one entry per network interface.
 const SYSFS_NET: &str = "/sys/class/net";
+/// How long to wait for carrier before trying DHCP anyway.
+const LINK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The resolved network configuration applied to the provisioning interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +197,16 @@ enum NicSelection {
 /// `choose_lease`) are pure and unit-tested.
 pub fn bring_up_provisioning_network(params: &BootParams) -> Result<NetConfig, NetError> {
     let selection = select_nics(Path::new(SYSFS_NET), params.bootif.as_deref())?;
+    match &selection {
+        NicSelection::Pinned(iface) => {
+            log::debug!(target: TARGET_NETWORK, "provisioning NIC {iface}")
+        }
+        NicSelection::Race(ifaces) => log::info!(
+            target: TARGET_NETWORK,
+            "no BOOTIF, racing DHCP on {}",
+            ifaces.join(", ")
+        ),
+    }
     match &params.ip {
         // Static config (`beskar7.ip`, D-013): no DHCP. It needs a single pinned
         // interface — `BOOTIF` or a lone NIC — because, without a lease, there is
@@ -239,6 +252,12 @@ fn bring_up_static(iface: &str, s: &StaticIp) -> Result<NetConfig, NetError> {
             source,
         })?;
     }
+    log::info!(
+        target: TARGET_NETWORK,
+        "static address {}/{} on {iface} (beskar7.ip)",
+        s.ip,
+        s.prefix_len
+    );
     Ok(NetConfig {
         iface: iface.to_string(),
         ip: s.ip,
@@ -304,6 +323,11 @@ fn bring_up_race(ifaces: &[String]) -> Result<NetConfig, NetError> {
             let _ = netlink::link_down(*ifindex);
         }
     }
+    log::info!(
+        target: TARGET_NETWORK,
+        "{win_iface} won the DHCP race, {} other links brought down",
+        results.len() - 1
+    );
     Ok(net_config(&win_iface, win_lease))
 }
 
@@ -491,12 +515,30 @@ fn wait_for_link(iface: &str) {
     use std::time::{Duration, Instant};
     let carrier = format!("{SYSFS_NET}/{iface}/carrier");
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(3) {
+    while start.elapsed() < LINK_WAIT {
         if read_trimmed(Path::new(&carrier)).as_deref() == Some("1") {
+            log::debug!(
+                target: TARGET_NETWORK,
+                "{iface}: carrier after {} ms",
+                start.elapsed().as_millis()
+            );
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    log::info!(
+        target: TARGET_NETWORK,
+        "{iface}: no carrier after {}s, trying anyway",
+        LINK_WAIT.as_secs()
+    );
+}
+
+/// `aa:bb:cc:dd:ee:ff`.
+pub(crate) fn mac_string(mac: [u8; 6]) -> String {
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// Count the leading one-bits of a subnet mask (DHCP option 1) into a prefix
@@ -517,6 +559,14 @@ fn mask_to_prefix_len(mask: Ipv4Addr) -> u8 {
 mod tests {
     use super::*;
     use crate::probe::testutil::{write, Scratch};
+
+    #[test]
+    fn mac_string_is_lowercase_colon_separated() {
+        assert_eq!(
+            mac_string([0x52, 0x54, 0x00, 0xAB, 0x0c, 0x01]),
+            "52:54:00:ab:0c:01"
+        );
+    }
 
     fn write_iface(root: &Path, name: &str, mac: &str) {
         write(root, &format!("{name}/address"), &format!("{mac}\n"));
