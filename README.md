@@ -183,7 +183,9 @@ The word after `beskar7:` is the step: `boot`, `modules`, `network`, `inspect`,
 progress is printed at most every 5 seconds, because serial is slow.
 
 To see the output on a serial console, the kernel cmdline needs a `console=` for
-it, e.g. `console=tty0 console=ttyS0,115200n8`.
+it, e.g. `console=tty0 console=ttyS0,115200n8`. beskar7 also renders `loglevel=4`,
+which keeps the kernel's print of its cmdline, token included, off the consoles; it
+does not hide the inspector's lines.
 
 `beskar7.debug=true` adds detail: each NIC and disk the probe found, why each disk
 candidate was skipped, each kernel module, each DHCP message, and each callback
