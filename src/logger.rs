@@ -9,6 +9,8 @@
 //! is written to each device in `/sys/class/tty/console/active`, so the VGA remote
 //! view and the serial console show the same thing. Writing to `/dev/kmsg` instead
 //! would hit the kernel's rate limit on userspace writes (`printk.devkmsg=ratelimit`).
+//! Consoles are opened non-blocking, so a stuck serial or SOL console drops lines
+//! instead of blocking PID 1.
 //!
 //! ## Secret hygiene (§9)
 //! Only records whose target is one of [`ALLOWED_TARGETS`] are written. Records
@@ -102,7 +104,7 @@ impl Log for ConsoleLogger {
             let _ = std::io::stderr().write_all(line.as_bytes());
             return;
         }
-        // A console that fails a write is skipped; logging never fails the run.
+        // A full (EAGAIN) or failing console drops the line; logging never blocks or fails the run.
         for sink in sinks.iter_mut() {
             let _ = sink.write_all(line.as_bytes());
         }
@@ -139,23 +141,26 @@ pub fn use_active_consoles() {
         return;
     };
     let mut opened: Vec<Sink> = Vec::new();
+    let mut opened_names: Vec<String> = Vec::new();
     for name in parse_active_consoles(&active) {
         let path = format!("{DEV_DIR}/{name}");
         match OpenOptions::new()
             .write(true)
-            .custom_flags(nix::libc::O_NOCTTY)
+            .custom_flags(nix::libc::O_NOCTTY | nix::libc::O_NONBLOCK)
             .open(&path)
         {
-            Ok(file) => opened.push(Box::new(file)),
+            Ok(file) => {
+                opened.push(Box::new(file));
+                opened_names.push(name);
+            }
             Err(e) => log::warn!(target: TARGET_BOOT, "cannot open console {path}: {e}"),
         }
     }
     if opened.is_empty() {
         return;
     }
-    let names = parse_active_consoles(&active).join(", ");
     set_sinks(opened);
-    log::info!(target: TARGET_BOOT, "logging to consoles {names}");
+    log::info!(target: TARGET_BOOT, "logging to consoles {}", opened_names.join(", "));
 }
 
 fn set_sinks(sinks: Vec<Sink>) {
@@ -252,6 +257,18 @@ mod tests {
         }
     }
 
+    /// A console whose output buffer is full, as a non-blocking tty reports it.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }
+    }
+
     #[test]
     fn line_has_uptime_prefix_target_and_message() {
         let line = format_line(
@@ -335,7 +352,11 @@ mod tests {
     fn global_logger_writes_to_every_sink_and_drops_foreign_targets() {
         init_early();
         let (a, b) = (Capture::default(), Capture::default());
-        set_sinks(vec![Box::new(a.clone()), Box::new(b.clone())]);
+        set_sinks(vec![
+            Box::new(Full),
+            Box::new(a.clone()),
+            Box::new(b.clone()),
+        ]);
 
         log::info!(target: TARGET_CALLBACK, "report sent (202)");
         log::info!(target: "ureq::unversioned", "Authorization: Bearer sentinel-token");
