@@ -54,7 +54,7 @@ container image accordingly — so you can pull the right one without guessing:
 
 ```bash
 # the contract version your controller speaks: test/contract/VERSION in the beskar7 repo
-docker pull ghcr.io/beskar7/beskar7-inspector:contract-v4.5
+docker pull ghcr.io/beskar7/beskar7-inspector:contract-v4.6
 ```
 
 Images from v0.5.1 on are published under `ghcr.io/beskar7`. Images up to v0.5.0
@@ -65,13 +65,13 @@ air-gapped mirrors). It has no base image and nothing to run, so copy the files 
 of it:
 
 ```bash
-cid=$(docker create ghcr.io/beskar7/beskar7-inspector:contract-v4.5)
+cid=$(docker create ghcr.io/beskar7/beskar7-inspector:contract-v4.6)
 docker cp $cid:/vmlinuz . && docker cp $cid:/initrd.img . && docker rm $cid
 ```
 
 Building from source is still supported — see [Build, test, lint](#build-test-lint).
 
-## How it works (contract v4.5)
+## How it works (contract v4.6)
 
 Beskar7 renders a per-host iPXE script that boots this image with the `beskar7.*`
 parameters on the kernel cmdline. The inspector then runs two phases:
@@ -133,7 +133,7 @@ controller holds the host until the operator acts. It never inspects, fetches
 bootstrap data or writes an image. The wipe only runs as PID 1; `--dry-run`
 lists what it would wipe and touches nothing.
 
-**Inspect mode** (`beskar7.mode=inspect`, v4.5): to onboard a host before any
+**Inspect mode** (`beskar7.mode=inspect`, since v4.5): to onboard a host before any
 claim, the controller boots the inspector with only the callback parameters. It
 brings up the network (DHCP), probes the hardware, picks the disk a claim without
 a pin would write (but never writes it), `POST`s the report and powers off. No
@@ -145,7 +145,7 @@ inspect boot. Two different `beskar7.mode` values on one cmdline are refused. It
 calls any other endpoint, fetches an image, or touches a disk, the ESP or the UEFI
 boot entries.
 
-Every report (both modes) also carries the optional v4.5 fields
+Every report (both modes) also carries the optional fields added in v4.5
 `contractVersion`, `systemUUID` (SMBIOS Type 1), `bootMACAddress` (the NIC the
 inspector brought up) and `targetDisk` (the selected disk). A value the inspector
 can't determine is left out.
@@ -162,7 +162,7 @@ The wire contract — endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior — is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v4.5** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v4.6** (`CONTRACT_VERSION` in `src/lib.rs`).
 
 ## Console output
 
@@ -183,9 +183,11 @@ The word after `beskar7:` is the step: `boot`, `modules`, `network`, `inspect`,
 progress is printed at most every 5 seconds, because serial is slow.
 
 To see the output on a serial console, the kernel cmdline needs a `console=` for
-it, e.g. `console=tty0 console=ttyS0,115200n8`. beskar7 also renders `loglevel=4`,
-which keeps the kernel's print of its cmdline, token included, off the consoles; it
-does not hide the inspector's lines.
+it, e.g. `console=tty0 console=ttyS0,115200n8`. beskar7 renders one per entry of
+`spec.inspector.console` on the `PhysicalHost`. It also renders `loglevel=5`,
+which keeps the kernel's print of its cmdline, token included, off the consoles
+while kernel warnings, such as missing firmware, still show; it does not hide the
+inspector's lines.
 
 `beskar7.debug=true` adds detail: each NIC and disk the probe found, why each disk
 candidate was skipped, each kernel module, each DHCP message, and each callback
@@ -307,7 +309,7 @@ firmware they declare, and the mountpoints it needs), and
 takes the kernel from Alpine's `linux-lts`. An operator serves these two files to
 the boot infrastructure the controller's iPXE script points at.
 
-> **Status:** the inspector is feature-complete against contract v4.5 (incl. the
+> **Status:** the inspector is feature-complete against contract v4.6 (incl. the
 > provisioning-complete and provision-failed callbacks, clean mode and inspect mode) and fully unit- and
 > contract-tested. `make test-vm` smoke-boots the image in QEMU (Phase 1 only —
 > without a live callback the run stops after cmdline parsing).
