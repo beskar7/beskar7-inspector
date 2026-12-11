@@ -19,6 +19,7 @@ name = "beskar7-inspector"
 version = "0.6.0"
 dependencies = [
  "base64",
+ "log",
  "nix",
  "rustls",
  "serde",

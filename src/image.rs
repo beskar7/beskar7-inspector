@@ -45,9 +45,11 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
+
+use crate::logger::{format_bytes, redact_url, TARGET_IMAGE};
 
 /// Maximum image size the inspector will stream before aborting (§8.1 size
 /// bound). A build default — v2 defines no `beskar7.*` cmdline override. A Kairos
@@ -75,6 +77,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// should manage. A real transfer finishing slower than that is already broken.
 /// The controller's --deployment-timeout remains the outer backstop.
 const RECV_BODY_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// At most one progress line per interval: a serial console is slow.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
+const HEADER_CONTENT_LENGTH: &str = "content-length";
 
 /// Errors from fetching/verifying the target image. These carry no secrets — the
 /// image and its digest are public — so a logged `ImageError` is safe in full.
@@ -231,6 +236,7 @@ impl ImageFetcher {
         sink: &mut W,
     ) -> Result<u64, ImageError> {
         validate_image_scheme(url)?;
+        log::info!(target: TARGET_IMAGE, "fetching {}", redact_url(url));
         let resp = match self.agent.get(url).call() {
             Ok(resp) => {
                 let code = resp.status().as_u16();
@@ -243,7 +249,98 @@ impl ImageFetcher {
             }
             Err(e) => return Err(ImageError::Transport(crate::client::transport_kind(&e))),
         };
-        stream_verify(resp.into_body().into_reader(), expected, max_bytes, sink)
+        let total = resp
+            .headers()
+            .get(HEADER_CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let started = Instant::now();
+        let mut sink = ProgressWriter {
+            inner: sink,
+            written: 0,
+            progress: Progress::new(total, started),
+        };
+        let written = stream_verify(
+            resp.into_body().into_reader(),
+            expected,
+            max_bytes,
+            &mut sink,
+        )?;
+        log::info!(
+            target: TARGET_IMAGE,
+            "{} written in {}s, digest verified",
+            format_bytes(written),
+            started.elapsed().as_secs()
+        );
+        Ok(written)
+    }
+}
+
+/// Throttles image progress lines to one per [`PROGRESS_INTERVAL`].
+struct Progress {
+    total: Option<u64>,
+    started: Instant,
+    last: Instant,
+}
+
+impl Progress {
+    fn new(total: Option<u64>, now: Instant) -> Self {
+        Self {
+            total,
+            started: now,
+            last: now,
+        }
+    }
+
+    /// The progress line for `written` bytes at `now`, if one is due.
+    fn update(&mut self, written: u64, now: Instant) -> Option<String> {
+        if now.duration_since(self.last) < PROGRESS_INTERVAL {
+            return None;
+        }
+        self.last = now;
+        Some(self.line(written, now))
+    }
+
+    /// e.g. `1.2 GiB / 4.0 GiB (30%), 48.0 MiB/s`, or without the total when the
+    /// server sent no `Content-Length`.
+    fn line(&self, written: u64, now: Instant) -> String {
+        let secs = now.duration_since(self.started).as_secs_f64();
+        let rate = if secs > 0.0 {
+            format_bytes((written as f64 / secs) as u64)
+        } else {
+            format_bytes(0)
+        };
+        match self.total {
+            Some(total) if total > 0 => format!(
+                "{} / {} ({}%), {rate}/s",
+                format_bytes(written),
+                format_bytes(total),
+                written.saturating_mul(100) / total
+            ),
+            _ => format!("{} written, {rate}/s", format_bytes(written)),
+        }
+    }
+}
+
+/// A sink that logs [`Progress`] as bytes go through it.
+struct ProgressWriter<'a, W: Write> {
+    inner: &'a mut W,
+    written: u64,
+    progress: Progress,
+}
+
+impl<W: Write> Write for ProgressWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        if let Some(line) = self.progress.update(self.written, Instant::now()) {
+            log::info!(target: TARGET_IMAGE, "{line}");
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -404,6 +501,52 @@ mod tests {
                 "{bad:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn progress_is_throttled_to_the_interval() {
+        let start = Instant::now();
+        let mut p = Progress::new(Some(4 * 1024 * 1024 * 1024), start);
+        assert_eq!(p.update(1024, start + Duration::from_secs(1)), None);
+        let line = p.update(1_288_490_189, start + PROGRESS_INTERVAL);
+        assert_eq!(
+            line.as_deref(),
+            Some("1.2 GiB / 4.0 GiB (30%), 245.8 MiB/s")
+        );
+        assert_eq!(
+            p.update(
+                1_300_000_000,
+                start + PROGRESS_INTERVAL + Duration::from_secs(1)
+            ),
+            None
+        );
+        assert!(p
+            .update(1_400_000_000, start + PROGRESS_INTERVAL * 2)
+            .is_some());
+    }
+
+    #[test]
+    fn progress_without_a_total_shows_bytes_and_rate() {
+        let start = Instant::now();
+        let p = Progress::new(None, start);
+        assert_eq!(
+            p.line(10 * 1024 * 1024, start + Duration::from_secs(10)),
+            "10.0 MiB written, 1.0 MiB/s"
+        );
+    }
+
+    #[test]
+    fn progress_writer_passes_every_byte_through() {
+        let mut inner = Vec::new();
+        let mut w = ProgressWriter {
+            inner: &mut inner,
+            written: 0,
+            progress: Progress::new(None, Instant::now()),
+        };
+        w.write_all(b"abc").unwrap();
+        w.write_all(b"def").unwrap();
+        assert_eq!(w.written, 6);
+        assert_eq!(inner, b"abcdef");
     }
 
     #[test]

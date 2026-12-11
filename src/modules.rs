@@ -33,6 +33,8 @@ use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 
+use crate::logger::TARGET_MODULES;
+
 /// Root of the kernel module tree shipped in the initramfs.
 const MODULES_ROOT: &str = "/lib/modules";
 /// The build-time-resolved, dependency-ordered load-list, under
@@ -67,16 +69,16 @@ const SETTLE_STABLE_POLLS: u32 = 2;
 /// tree / load-list is present.
 pub fn load_drivers(bootif: Option<&str>) {
     let Some(list_path) = find_load_list() else {
-        eprintln!(
-            "beskar7-inspector: no kernel-module load-list under {MODULES_ROOT} \
-             (built-in drivers?); skipping module load"
+        log::info!(
+            target: TARGET_MODULES,
+            "no load-list under {MODULES_ROOT} (built-in drivers?); skipping module load"
         );
         return;
     };
     let content = match std::fs::read_to_string(&list_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("beskar7-inspector: cannot read module load-list: {e}; skipping");
+            log::warn!(target: TARGET_MODULES, "cannot read the load-list: {e}; skipping");
             return;
         }
     };
@@ -84,21 +86,28 @@ pub fn load_drivers(bootif: Option<&str>) {
     let (mut loaded, mut skipped, mut failed) = (0u32, 0u32, 0u32);
     for module in parse_load_list(&content) {
         match insmod(Path::new(module)) {
-            Ok(()) => loaded += 1,
+            Ok(()) => {
+                loaded += 1;
+                log::debug!(target: TARGET_MODULES, "loaded {module}");
+            }
             // EEXIST: already loaded, or built into the kernel. ENODEV/ENXIO: the
             // module loaded but its init found no matching device/CPU feature
             // (e.g. crc32c-intel on a CPU without the instruction — the generic
             // variant covers it). All are expected for a "load the whole curated
             // set, let devices bind" approach, not failures.
-            Err(Errno::EEXIST) | Err(Errno::ENODEV) | Err(Errno::ENXIO) => skipped += 1,
+            Err(e @ (Errno::EEXIST | Errno::ENODEV | Errno::ENXIO)) => {
+                skipped += 1;
+                log::debug!(target: TARGET_MODULES, "skipped {module}: {e}");
+            }
             Err(e) => {
                 failed += 1;
-                eprintln!("beskar7-inspector: module {module} failed to load: {e}");
+                log::warn!(target: TARGET_MODULES, "{module} failed to load: {e}");
             }
         }
     }
-    eprintln!(
-        "beskar7-inspector: kernel modules: {loaded} loaded, {skipped} already-present/no-device, {failed} failed"
+    log::info!(
+        target: TARGET_MODULES,
+        "{loaded} loaded, {skipped} already-present/no-device, {failed} failed"
     );
 
     settle(bootif);
@@ -236,13 +245,14 @@ fn settle(bootif: Option<&str>) {
     let ms = start.elapsed().as_millis();
     let DeviceCounts { block, nics, .. } = counts;
     match outcome {
-        SettleOutcome::Settled => eprintln!(
-            "beskar7-inspector: devices settled after {ms} ms: \
-             {block} block devices, {nics} network interfaces"
+        SettleOutcome::Settled => log::info!(
+            target: TARGET_MODULES,
+            "devices settled after {ms} ms: {block} block devices, {nics} network interfaces"
         ),
-        SettleOutcome::TimedOut => eprintln!(
-            "beskar7-inspector: device settle wait timed out after {ms} ms: \
-             {block} block devices, {nics} network interfaces; continuing{}",
+        SettleOutcome::TimedOut => log::warn!(
+            target: TARGET_MODULES,
+            "device settle wait timed out after {ms} ms: {block} block devices, \
+             {nics} network interfaces; continuing{}",
             timeout_hint(counts, bootif.is_some())
         ),
     }

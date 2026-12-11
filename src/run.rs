@@ -68,6 +68,10 @@ use crate::deploy::{self, DeployError, OemArtifacts, Part};
 use crate::efiboot::{self, BootEntry, EfiBootError};
 use crate::esp::{self, EspError, EspPartition};
 use crate::image::DEFAULT_MAX_IMAGE_BYTES;
+use crate::logger::{
+    self, format_bytes, TARGET_BOOT, TARGET_BOOTSTRAP, TARGET_CALLBACK, TARGET_CLEAN,
+    TARGET_DEPLOY, TARGET_DISK, TARGET_ESP, TARGET_INSPECT, TARGET_NETWORK,
+};
 use crate::net::{self, NetError};
 use crate::oem::{self, OemError};
 use crate::probe;
@@ -150,9 +154,12 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
         // Best-effort: a host without CAP_IPC_LOCK falls back to the
         // swapless-ramdisk assumption.
         lock_memory();
+        logger::use_active_consoles();
     }
 
     let params = BootParams::from_proc_cmdline()?;
+    logger::set_debug(params.debug);
+    log::debug!(target: TARGET_BOOT, "debug logging on (beskar7.debug)");
 
     let mut boot_iface = None;
     if !dry_run {
@@ -169,19 +176,22 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
         let net = match net::bring_up_provisioning_network(&params) {
             Ok(net) => net,
             Err(e) => {
-                eprintln!("beskar7-inspector: network not up: {e}");
+                log::error!(target: TARGET_NETWORK, "not up: {e}");
                 return fail_before_report(&params, dry_run, e.into());
             }
         };
-        eprintln!(
-            "beskar7-inspector: network up on {} ({}/{})",
-            net.iface, net.ip, net.prefix_len
+        log::info!(
+            target: TARGET_NETWORK,
+            "up on {} ({}/{})",
+            net.iface,
+            net.ip,
+            net.prefix_len
         );
         // Write DHCP-provided DNS (option 6) so a hostname beskar7.api resolves.
         // Best-effort: an IP-literal beskar7.api (the recommended form, §8.2) needs
         // no resolver, so a write failure must not abort provisioning.
         if let Err(e) = net::write_resolv_conf(&net.dns) {
-            eprintln!("beskar7-inspector: could not write /etc/resolv.conf: {e}");
+            log::warn!(target: TARGET_NETWORK, "could not write /etc/resolv.conf: {e}");
         }
         boot_iface = Some(net.iface);
     }
@@ -191,19 +201,22 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
     }
 
     // ── Phase 1: enroll & inspect (always) ──────────────────────────────────
+    log::info!(target: TARGET_INSPECT, "probing hardware");
     let mut report = probe::collect();
+    log_probe_summary(&report);
     // Select the target disk now so the choice (or its absence) is logged during
     // enrollment; it is only *required* for Phase 2. min_bytes is 0 here — the
     // image size is unknown until the stream, and deploy caps the write at the
     // disk's capacity (§8.1).
     let target = target_disk::select(params.disk.as_deref(), 0);
     match &target {
-        Ok(t) => eprintln!(
-            "beskar7-inspector: target disk {} ({} bytes)",
+        Ok(t) => log::info!(
+            target: TARGET_DISK,
+            "target {} ({})",
             t.dev_path(),
-            t.size_bytes
+            format_bytes(t.size_bytes)
         ),
-        Err(e) => eprintln!("beskar7-inspector: no target disk yet: {e}"),
+        Err(e) => log::warn!(target: TARGET_DISK, "no target disk yet: {e}"),
     }
     if let Some(iface) = &boot_iface {
         report.set_boot_nic(iface);
@@ -221,6 +234,43 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
         client,
     };
     after_probe(&params, dry_run, Probed { report, target }, &host)
+}
+
+/// Log what the probe found: a summary line, and per-device detail in debug.
+/// The report holds hardware facts only, nothing secret.
+fn log_probe_summary(report: &InspectionReport) {
+    log::info!(
+        target: TARGET_INSPECT,
+        "{} {}: {} CPUs, {} memory modules, {} disks, {} NICs, {} boot",
+        report.manufacturer,
+        report.model,
+        report.cpus.len(),
+        report.memory.len(),
+        report.disks.len(),
+        report.nics.len(),
+        report.boot_mode_detected
+    );
+    for nic in &report.nics {
+        log::debug!(
+            target: TARGET_INSPECT,
+            "nic {} {} driver={} speed={} ips=[{}]",
+            nic.name,
+            nic.mac_address,
+            nic.driver,
+            nic.speed,
+            nic.ip_addresses.join(", ")
+        );
+    }
+    for disk in &report.disks {
+        log::debug!(
+            target: TARGET_INSPECT,
+            "disk {} {} {} GB {}",
+            disk.name,
+            disk.disk_type,
+            disk.size_gb,
+            disk.model
+        );
+    }
 }
 
 /// What the probe found: the report and the target disk choice.
@@ -307,17 +357,18 @@ fn after_probe(
         let budget = params.timeout.unwrap_or(DEFAULT_POLL_BUDGET);
         let result = submit_inspect_report(host, &report, budget);
         match &result {
-            Ok(()) => eprintln!("beskar7-inspector: inspection report accepted"),
-            Err(e) => eprintln!("beskar7-inspector: inspection report not accepted: {e}"),
+            Ok(()) => log::info!(target: TARGET_INSPECT, "report accepted"),
+            Err(e) => log::error!(target: TARGET_INSPECT, "report not accepted: {e}"),
         }
         return end_inspect(result, dry_run, || host.power_off());
     }
 
+    log::info!(target: TARGET_INSPECT, "sending report");
     host.submit_report(&report)?;
-    eprintln!("beskar7-inspector: inspection report accepted");
+    log::info!(target: TARGET_INSPECT, "report accepted");
 
     if dry_run {
-        eprintln!("beskar7-inspector: --dry-run, stopping after Phase 1");
+        log::info!(target: TARGET_BOOT, "--dry-run, stopping after Phase 1");
         return Ok(());
     }
 
@@ -328,12 +379,17 @@ fn after_probe(
     // timeout.
     let target = require_target(target, |reason| host.provision_failed(reason))?;
     let max_polls = poll_budget_iterations(params.timeout);
+    log::info!(
+        target: TARGET_BOOTSTRAP,
+        "waiting for bootstrap data (polling every {}s, up to {max_polls} times)",
+        POLL_INTERVAL.as_secs()
+    );
     let user_data = Zeroizing::new(poll_bootstrap(
         max_polls,
         |d| host.sleep(d),
         || host.fetch_bootstrap(),
     )?);
-    eprintln!("beskar7-inspector: bootstrap data received");
+    log::info!(target: TARGET_BOOTSTRAP, "data received");
 
     // Fetched before the disk write, so a refusal never costs a wiped disk (§4.6).
     let network_data = require_network_data(host.fetch_network_data(), |reason| {
@@ -341,13 +397,14 @@ fn after_probe(
     })?
     .map(Zeroizing::new);
     match &network_data {
-        Some(data) => eprintln!(
-            "beskar7-inspector: network data received ({} bytes)",
+        Some(data) => log::info!(
+            target: TARGET_BOOTSTRAP,
+            "network data received ({} bytes)",
             data.len()
         ),
-        None => eprintln!("beskar7-inspector: no network data for this host"),
+        None => log::info!(target: TARGET_BOOTSTRAP, "no network data for this host"),
     }
-    eprintln!("beskar7-inspector: provisioning");
+    log::info!(target: TARGET_DEPLOY, "provisioning {}", target.dev_path());
 
     let artifacts = OemArtifacts {
         user_data: &user_data,
@@ -376,9 +433,9 @@ fn after_probe(
     // (as RunError::Client) rather than rebooting silently, so the controller can
     // re-drive the host.
     host.provisioned()?;
-    eprintln!("beskar7-inspector: provisioned-complete callback accepted");
+    log::info!(target: TARGET_CALLBACK, "provisioned callback accepted");
 
-    eprintln!("beskar7-inspector: provisioned, rebooting into the target OS");
+    log::info!(target: TARGET_BOOT, "provisioned, rebooting into the target OS");
     Err(RunError::Deploy(host.reboot()))
 }
 
@@ -388,13 +445,15 @@ fn run_clean(params: &BootParams, dry_run: bool) -> Result<(), RunError> {
     if dry_run {
         for (disk, ranges) in clean::plan() {
             match ranges {
-                Ok(r) => eprintln!(
-                    "beskar7-inspector: --dry-run, would wipe {} ({} ranges)",
+                Ok(r) => log::info!(
+                    target: TARGET_CLEAN,
+                    "--dry-run, would wipe {} ({} ranges)",
                     disk.dev_path(),
                     r.len()
                 ),
-                Err(e) => eprintln!(
-                    "beskar7-inspector: --dry-run, would fail on {}: {e}",
+                Err(e) => log::info!(
+                    target: TARGET_CLEAN,
+                    "--dry-run, would fail on {}: {e}",
                     disk.dev_path()
                 ),
             }
@@ -403,12 +462,13 @@ fn run_clean(params: &BootParams, dry_run: bool) -> Result<(), RunError> {
     }
 
     let client = CallbackClient::new(params)?;
+    log::info!(target: TARGET_CLEAN, "wiping every eligible disk");
     report_clean(
         clean::wipe_all_disks(),
         || client.cleaned(),
         |reason| client.clean_failed(reason),
     )?;
-    eprintln!("beskar7-inspector: cleaned callback accepted, powering off");
+    log::info!(target: TARGET_CLEAN, "cleaned callback accepted, powering off");
     Err(RunError::Deploy(deploy::power_off_now()))
 }
 
@@ -425,7 +485,11 @@ fn submit_inspect_report(
     loop {
         match host.submit_report(report) {
             Err(ClientError::RetriesExhausted(last)) if host.now() + POLL_INTERVAL < deadline => {
-                eprintln!("beskar7-inspector: controller not reachable yet ({last}), retrying");
+                log::warn!(
+                    target: TARGET_CALLBACK,
+                    "controller not reachable yet ({last}), next round in {}s",
+                    POLL_INTERVAL.as_secs()
+                );
                 host.sleep(POLL_INTERVAL);
             }
             result => return result.map_err(RunError::from),
@@ -443,7 +507,7 @@ fn end_inspect(
     if dry_run {
         return result;
     }
-    eprintln!("beskar7-inspector: inspect run done, powering off");
+    log::info!(target: TARGET_BOOT, "inspect run done, powering off");
     Err(RunError::Deploy(power_off()))
 }
 
@@ -456,16 +520,16 @@ fn report_clean(
 ) -> Result<(), RunError> {
     let e = match wiped {
         Ok(disks) => {
-            eprintln!("beskar7-inspector: wiped {}", disks.join(", "));
+            log::info!(target: TARGET_CLEAN, "wiped {}", disks.join(", "));
             return cleaned().map_err(RunError::from);
         }
         Err(e) => e,
     };
-    eprintln!("beskar7-inspector: cleaning failed: {e}");
+    log::error!(target: TARGET_CLEAN, "cleaning failed: {e}");
     let reason = e.reason();
     match clean_failed(&reason) {
-        Ok(()) => eprintln!("beskar7-inspector: clean-failed callback accepted ({reason})"),
-        Err(cb) => eprintln!("beskar7-inspector: clean-failed callback did not land: {cb}"),
+        Ok(()) => log::info!(target: TARGET_CLEAN, "clean-failed callback accepted ({reason})"),
+        Err(cb) => log::warn!(target: TARGET_CLEAN, "clean-failed callback did not land: {cb}"),
     }
     Err(RunError::Clean(e))
 }
@@ -501,8 +565,14 @@ fn report_provision_failure(
 ) -> RunError {
     let reason = provision_failure_reason(&e);
     match provision_failed(reason) {
-        Ok(()) => eprintln!("beskar7-inspector: provision-failed callback accepted ({reason})"),
-        Err(cb) => eprintln!("beskar7-inspector: provision-failed callback did not land: {cb}"),
+        Ok(()) => log::info!(
+            target: TARGET_DEPLOY,
+            "provision-failed callback accepted ({reason})"
+        ),
+        Err(cb) => log::warn!(
+            target: TARGET_DEPLOY,
+            "provision-failed callback did not land: {cb}"
+        ),
     }
     e
 }
@@ -524,15 +594,17 @@ fn run_deploy_steps(
         &params.target_digest,
         DEFAULT_MAX_IMAGE_BYTES,
     )?;
+    log::info!(target: TARGET_DEPLOY, "re-reading the partition table of {}", target.dev_path());
     deploy::reread_partition_table(target)?;
     esp_boot_entry_step(
         std::path::Path::new(crate::probe::system::EFI_SYSFS_PATH).exists(),
         || esp::find_esp_partition(target),
         |esp| {
             for disk in esp::other_disks_with_guid(target, &esp.gpt.unique_guid) {
-                eprintln!(
-                    "beskar7-inspector: warning: /dev/{disk} also has a partition with the ESP's \
-                     GUID {}; the firmware may boot either disk",
+                log::warn!(
+                    target: TARGET_ESP,
+                    "/dev/{disk} also has a partition with the ESP's GUID {}; the firmware \
+                     may boot either disk",
                     esp::guid_string(&esp.gpt.unique_guid)
                 );
             }
@@ -540,7 +612,7 @@ fn run_deploy_steps(
                 esp,
                 |esp| {
                     let prepared = deploy::prepare_esp(esp)?;
-                    eprintln!("beskar7-inspector: {}", esp_prepared_line(&prepared, esp));
+                    log::info!(target: TARGET_ESP, "{}", esp_prepared_line(&prepared, esp));
                     Ok(())
                 },
                 efiboot::ensure_disk_boot_entry,
@@ -548,6 +620,7 @@ fn run_deploy_steps(
         },
     )?;
     let oem_partition = oem::find_oem_partition(target)?;
+    log::info!(target: TARGET_DEPLOY, "writing the host config to COS_OEM");
     deploy::inject_oem_config(&oem_partition, artifacts)?;
     Ok(())
 }
@@ -564,13 +637,13 @@ fn esp_boot_entry_step(
     register: impl FnOnce(&EspPartition) -> Result<(), RunError>,
 ) -> Result<(), RunError> {
     if !efi {
-        eprintln!("beskar7-inspector: legacy BIOS boot, skipping the UEFI boot entry");
+        log::info!(target: TARGET_ESP, "legacy BIOS boot, skipping the UEFI boot entry");
         return Ok(());
     }
     match find() {
         Ok(esp) => register(&esp),
         Err(e) if e.is_absent() => {
-            eprintln!("beskar7-inspector: {e}, skipping the UEFI boot entry");
+            log::info!(target: TARGET_ESP, "{e}, skipping the UEFI boot entry");
             Ok(())
         }
         Err(e) => Err(e.into()),
@@ -594,7 +667,7 @@ fn register_boot_entry(
     ensure: impl FnOnce(&EspPartition) -> Result<BootEntry, EfiBootError>,
 ) -> Result<(), RunError> {
     verify(esp)?;
-    eprintln!("beskar7-inspector: {}", boot_entry_line(&ensure(esp), esp));
+    log::info!(target: TARGET_ESP, "{}", boot_entry_line(&ensure(esp), esp));
     Ok(())
 }
 
@@ -742,9 +815,9 @@ fn deploy_error_reason(e: &DeployError) -> &'static str {
 fn lock_memory() {
     use nix::sys::mman::{mlockall, MlockAllFlags};
     if let Err(e) = mlockall(MlockAllFlags::MCL_CURRENT | MlockAllFlags::MCL_FUTURE) {
-        eprintln!(
-            "beskar7-inspector: warning: mlockall failed ({e}); secret pages rely \
-             on the ramdisk being swapless (§9)"
+        log::warn!(
+            target: TARGET_BOOT,
+            "mlockall failed ({e}); secret pages rely on the ramdisk being swapless (§9)"
         );
     }
 }
@@ -824,17 +897,23 @@ fn poll_bootstrap(
     mut fetch: impl FnMut() -> Result<Vec<u8>, ClientError>,
 ) -> Result<Vec<u8>, RunError> {
     for attempt in 0..max_polls {
-        match fetch() {
+        let e = match fetch() {
             Ok(data) => return Ok(data),
-            Err(e) => match classify_poll(&e) {
-                PollVerdict::Abort => return Err(RunError::BootstrapAborted(e)),
-                PollVerdict::NotReady => {
-                    if attempt + 1 < max_polls {
-                        sleep(POLL_INTERVAL);
-                    }
-                }
-            },
+            Err(e) => e,
+        };
+        if classify_poll(&e) == PollVerdict::Abort {
+            return Err(RunError::BootstrapAborted(e));
         }
+        if attempt + 1 == max_polls {
+            break;
+        }
+        log::info!(
+            target: TARGET_BOOTSTRAP,
+            "not ready yet ({e}), next try in {}s ({}/{max_polls})",
+            POLL_INTERVAL.as_secs(),
+            attempt + 1
+        );
+        sleep(POLL_INTERVAL);
     }
     Err(RunError::BootstrapTimeout)
 }

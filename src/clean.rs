@@ -22,6 +22,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::deploy;
+use crate::logger::TARGET_CLEAN;
 use crate::probe::read_trimmed;
 use crate::target_disk::{self, TargetDisk};
 
@@ -102,7 +103,10 @@ pub fn wipe_all_disks() -> Result<Vec<String>, CleanError> {
     require_init(std::process::id())?;
     let disks = settle(target_disk::wipe_candidates, std::thread::sleep);
     let block = Path::new(SYSFS_BLOCK);
-    let wiped = wipe_disks(&disks, |disk| wipe_disk(block, disk))?;
+    let wiped = wipe_disks(&disks, |disk| {
+        log::info!(target: TARGET_CLEAN, "wiping {}", disk.dev_path());
+        wipe_disk(block, disk)
+    })?;
     // A disk that came up after the settle must not be reported as cleaned (§4.7).
     let missed = unwiped(&wiped, &target_disk::wipe_candidates());
     if !missed.is_empty() {
@@ -201,7 +205,7 @@ fn wipe_disk(block_dir: &Path, disk: &TargetDisk) -> Result<(), String> {
     drop(file);
     // The wipe already happened; a busy re-read only leaves stale partition nodes.
     if let Err(e) = deploy::reread_partition_table(disk) {
-        eprintln!("beskar7-inspector: warning: {e}");
+        log::warn!(target: TARGET_CLEAN, "{e}");
     }
     Ok(())
 }
