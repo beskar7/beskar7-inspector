@@ -197,7 +197,7 @@ fn other_disks_with_guid_in(
 
 /// A disk's logical block size from sysfs, or [`DEFAULT_BLOCK_SIZE`] when it isn't
 /// reported (or isn't a plausible power of two).
-fn logical_block_size(block_dir: &Path, kname: &str) -> u64 {
+pub(crate) fn logical_block_size(block_dir: &Path, kname: &str) -> u64 {
     read_trimmed(&block_dir.join(kname).join("queue/logical_block_size"))
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|n| *n >= DEFAULT_BLOCK_SIZE && n.is_power_of_two())

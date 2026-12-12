@@ -24,6 +24,30 @@ pub enum BootMode {
     Inspect,
 }
 
+/// How the per-host data lands on the target disk (`beskar7.layout`, contract v5 §5).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ImageLayout {
+    /// No `beskar7.layout`, or `kairos`: the `COS_OEM` inject (§9.1 step 5).
+    #[default]
+    Kairos,
+    /// `beskar7.layout=generic`: the `CIDATA` config drive (§9.5).
+    Generic {
+        /// `beskar7.hostname`: the owner Machine's name, written as `local-hostname`.
+        hostname: String,
+    },
+}
+
+/// The cmdline key that selects the image layout.
+const LAYOUT_KEY: &str = "beskar7.layout";
+/// The `beskar7.layout` value of a Kairos image, the same as no layout.
+const LAYOUT_KAIROS: &str = "kairos";
+/// The `beskar7.layout` value of a cloud image with a config drive.
+const LAYOUT_GENERIC: &str = "generic";
+/// The cmdline key carrying the hostname of a `generic` layout.
+const HOSTNAME_KEY: &str = "beskar7.hostname";
+/// The longest Kubernetes object name, which `beskar7.hostname` carries.
+const MAX_HOSTNAME_LEN: usize = 253;
+
 /// The cmdline key that selects the boot mode.
 const MODE_KEY: &str = "beskar7.mode";
 /// The `beskar7.mode` value of a cleaning boot.
@@ -104,6 +128,9 @@ pub struct BootParams {
     /// `beskar7.mode`; in [`BootMode::Clean`] and [`BootMode::Inspect`] the target, digest,
     /// provider-id, disk and ip are empty.
     pub mode: BootMode,
+    /// `beskar7.layout` with `beskar7.hostname` (v5); always [`ImageLayout::Kairos`]
+    /// outside [`BootMode::Provision`]. Non-secret.
+    pub layout: ImageLayout,
 }
 
 /// Errors from parsing the kernel cmdline. Messages never include parameter
@@ -128,6 +155,13 @@ pub enum CmdlineError {
     /// `beskar7.mode` was given more than once with different values.
     #[error("beskar7.mode is given twice with different values")]
     ConflictingMode,
+    /// `beskar7.layout` was present with a value other than `kairos` or `generic`,
+    /// or given twice with different values (§5, fail closed).
+    #[error("beskar7.layout is not a known layout")]
+    InvalidLayout,
+    /// `beskar7.layout=generic` without a valid `beskar7.hostname` (§5, fail closed).
+    #[error("beskar7.hostname is missing or not a Kubernetes object name")]
+    InvalidHostname,
     /// `/proc/cmdline` could not be read.
     #[error("reading /proc/cmdline")]
     Io(#[from] std::io::Error),
@@ -160,6 +194,8 @@ impl BootParams {
         let mut timeout = None;
         let mut debug = false;
         let mut mode = None;
+        let mut layout = None;
+        let mut hostname = None;
 
         for param in cmdline.split_ascii_whitespace() {
             // Split on the FIRST '=' so that base64 '=' padding in beskar7.ca is
@@ -168,6 +204,9 @@ impl BootParams {
                 // A bare `beskar7.mode` is a mode we don't know, not a provisioning run.
                 if param == MODE_KEY {
                     set_mode(&mut mode, "")?;
+                }
+                if param == LAYOUT_KEY {
+                    set_layout(&mut layout, "")?;
                 }
                 continue;
             };
@@ -192,6 +231,8 @@ impl BootParams {
                 }
                 "beskar7.debug" => debug = value.eq_ignore_ascii_case("true"),
                 MODE_KEY => set_mode(&mut mode, value)?,
+                LAYOUT_KEY => set_layout(&mut layout, value)?,
+                HOSTNAME_KEY => hostname = non_empty(value),
                 _ => {}
             }
         }
@@ -210,7 +251,9 @@ impl BootParams {
             provider_id = Some(String::new());
             disk = None;
             ip = None;
+            layout = None;
         }
+        let layout = parse_layout(layout, hostname)?;
         let ip = ip
             .map(|v| StaticIp::parse(&v).ok_or(CmdlineError::InvalidStaticIp))
             .transpose()?;
@@ -250,8 +293,46 @@ impl BootParams {
             timeout,
             debug,
             mode,
+            layout,
         })
     }
+}
+
+/// Record a `beskar7.layout` value, refusing one that differs from an earlier one.
+fn set_layout<'a>(layout: &mut Option<&'a str>, value: &'a str) -> Result<(), CmdlineError> {
+    match *layout {
+        Some(earlier) if earlier != value => Err(CmdlineError::InvalidLayout),
+        _ => {
+            *layout = Some(value);
+            Ok(())
+        }
+    }
+}
+
+/// The [`ImageLayout`] for a `beskar7.layout` value and the `beskar7.hostname` it needs.
+fn parse_layout(
+    layout: Option<&str>,
+    hostname: Option<String>,
+) -> Result<ImageLayout, CmdlineError> {
+    match layout {
+        None | Some(LAYOUT_KAIROS) => Ok(ImageLayout::Kairos),
+        Some(LAYOUT_GENERIC) => match hostname {
+            Some(h) if valid_hostname(&h) => Ok(ImageLayout::Generic { hostname: h }),
+            _ => Err(CmdlineError::InvalidHostname),
+        },
+        Some(_) => Err(CmdlineError::InvalidLayout),
+    }
+}
+
+/// Whether `h` is a Kubernetes object name (DNS subdomain): `[a-z0-9.-]`, alphanumeric at both ends.
+fn valid_hostname(h: &str) -> bool {
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let bytes = h.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_HOSTNAME_LEN
+        && alnum(bytes[0])
+        && alnum(bytes[bytes.len() - 1])
+        && bytes.iter().all(|&c| alnum(c) || c == b'-' || c == b'.')
 }
 
 /// Record a `beskar7.mode` value, refusing one that differs from an earlier one.
@@ -662,5 +743,86 @@ mod tests {
         );
         let p = BootParams::parse(&line).expect("valid");
         assert!(!p.debug);
+    }
+
+    #[test]
+    fn no_layout_is_kairos() {
+        let p = BootParams::parse(&minimal()).expect("valid cmdline");
+        assert_eq!(p.layout, ImageLayout::Kairos);
+    }
+
+    #[test]
+    fn kairos_layout_is_the_same_as_none() {
+        let p = BootParams::parse(&format!("{} beskar7.layout=kairos", minimal())).unwrap();
+        assert_eq!(p.layout, ImageLayout::Kairos);
+    }
+
+    #[test]
+    fn generic_layout_carries_the_hostname() {
+        let p = BootParams::parse(&format!(
+            "{} beskar7.layout=generic beskar7.hostname=machine-01",
+            minimal()
+        ))
+        .unwrap();
+        assert_eq!(
+            p.layout,
+            ImageLayout::Generic {
+                hostname: "machine-01".into()
+            }
+        );
+    }
+
+    #[test]
+    fn generic_layout_without_a_valid_hostname_fails_closed() {
+        for extra in [
+            "beskar7.layout=generic",
+            "beskar7.layout=generic beskar7.hostname=",
+            "beskar7.layout=generic beskar7.hostname=Machine-01",
+            "beskar7.layout=generic beskar7.hostname=-machine",
+            "beskar7.layout=generic beskar7.hostname=machine_01",
+        ] {
+            let err = BootParams::parse(&format!("{} {extra}", minimal())).unwrap_err();
+            assert!(
+                matches!(err, CmdlineError::InvalidHostname),
+                "{extra}: {err:?}"
+            );
+        }
+        let long = "a".repeat(MAX_HOSTNAME_LEN + 1);
+        let err = BootParams::parse(&format!(
+            "{} beskar7.layout=generic beskar7.hostname={long}",
+            minimal()
+        ))
+        .unwrap_err();
+        assert!(matches!(err, CmdlineError::InvalidHostname));
+    }
+
+    #[test]
+    fn unknown_or_conflicting_layout_fails_closed() {
+        for extra in [
+            "beskar7.layout=ignition",
+            "beskar7.layout",
+            "beskar7.layout=generic beskar7.layout=kairos beskar7.hostname=m",
+        ] {
+            let err = BootParams::parse(&format!("{} {extra}", minimal())).unwrap_err();
+            assert!(
+                matches!(err, CmdlineError::InvalidLayout),
+                "{extra}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hostname_without_the_generic_layout_is_ignored() {
+        let p = BootParams::parse(&format!("{} beskar7.hostname=machine-01", minimal())).unwrap();
+        assert_eq!(p.layout, ImageLayout::Kairos);
+    }
+
+    #[test]
+    fn clean_and_inspect_boots_ignore_the_layout() {
+        let p = BootParams::parse(&format!(
+            "{CLEAN} beskar7.layout=generic beskar7.hostname=machine-01"
+        ))
+        .unwrap();
+        assert_eq!(p.layout, ImageLayout::Kairos);
     }
 }

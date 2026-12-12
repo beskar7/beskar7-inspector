@@ -71,7 +71,7 @@ docker cp $cid:/vmlinuz . && docker cp $cid:/initrd.img . && docker rm $cid
 
 Building from source is still supported — see [Build, test, lint](#build-test-lint).
 
-## How it works (contract v4.6)
+## How it works (contract v5)
 
 Beskar7 renders a per-host iPXE script that boots this image with the `beskar7.*`
 parameters on the kernel cmdline. The inspector then runs two phases:
@@ -82,12 +82,23 @@ parameters on the kernel cmdline. The inspector then runs two phases:
    verified TLS (success is `202 Accepted`). `--dry-run` stops here.
 2. **Provision** (when bootstrap data is ready) — `GET` the CAPI bootstrap
    user-data and the host's network data (if any; a `409` refusal fails the
-   host before the disk is touched), stream the digest-pinned whole-disk OS image (a Kairos raw image)
+   host before the disk is touched), stream the digest-pinned whole-disk OS image (a Kairos or cloud raw image)
    onto the selected disk while verifying its SHA-256, register a UEFI boot
    entry for the image's ESP loader, inject a per-host cloud-config (carrying
    the join secret), the provider-id and the network data into the image's
    `COS_OEM` partition, and `reboot(2)` into
    the provisioned OS.
+
+   With `beskar7.layout=generic` (v5, for Ubuntu, Debian or RHEL-like cloud
+   images) there is no `COS_OEM`. The inspector moves the image's backup GPT to
+   the end of the disk, adds an 8 MiB partition there, formats it vfat with the
+   label `CIDATA`, and writes `user-data` (the bootstrap data, verbatim),
+   `meta-data` (`instance-id`, `provider-id` and `local-hostname` from
+   `beskar7.hostname`) and `network-config` (the network data, when there is
+   any) to it, which cloud-init's NoCloud datasource reads on first boot. The
+   space between the image and the drive stays free for `growpart`. Only GPT
+   images are supported; an MBR image fails the deploy. If a step after the
+   drive was added fails, the drive is zeroed and its GPT entry removed.
 
    The boot entry starts the removable-media loader for the inspector's
    architecture, `\EFI\BOOT\BOOTX64.EFI` on x86_64 and `\EFI\BOOT\BOOTAA64.EFI`
@@ -155,6 +166,7 @@ power on → PXE → controller-rendered iPXE → inspector
               Phase 1: probe → POST report (202)
               Phase 2: GET bootstrap + network-data → write image (digest-verified)
                        → UEFI boot entry for the ESP → inject COS_OEM config
+                         (generic: → CIDATA config drive instead)
                        → reboot → target OS
 ```
 
@@ -162,7 +174,7 @@ The wire contract — endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior — is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v4.6** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v5** (`CONTRACT_VERSION` in `src/lib.rs`).
 
 ## Console output
 
@@ -219,7 +231,7 @@ hardware is absent binds nothing.
 | | Marvell/QLogic FastLinQ, Emulex OneConnect, Marvell/Aquantia AQtion, AMD/Solarflare, Chelsio T4–T6, Cisco UCS VIC | `qede`, `be2net`, `atlantic`, `sfc`, `cxgb4`, `enic` |
 | | Virtual: virtio, VMware vmxnet3 | `virtio_net`, `vmxnet3` |
 | Filesystem | ext4 (for the image's `COS_OEM` partition) | `ext4` |
-| | FAT (for the image's ESP: the loader check and the `startup.nsh` fallback) | `vfat`, `nls_cp437`, `nls_ascii` |
+| | FAT (for the image's ESP: the loader check and the `startup.nsh` fallback; the `CIDATA` config drive) | `vfat`, `nls_cp437`, `nls_ascii` |
 | | efivarfs (for the disk's UEFI boot entry) | `efivarfs` |
 
 Drivers that need device firmware get it from the image. At build time, every
@@ -285,7 +297,9 @@ entries do not cover.
   be served over plain HTTP and is gated by `beskar7.target-digest`; the inspector
   never boots a non-matching image.
 - The **join secret** is written only to a `0600`/root file on the verified
-  `COS_OEM` partition, held in zeroizing buffers, and pinned out of swap with
+  `COS_OEM` partition (or, for `beskar7.layout=generic`, to `user-data` on the
+  `CIDATA` config drive the inspector adds to the target disk; vfat has no file
+  modes, so it is readable by whoever can mount the drive), held in zeroizing buffers, and pinned out of swap with
   `mlockall`. The bearer token, boot nonce, full cmdline, and user-data are never
   logged.
 - Device identity is re-verified (`st_rdev`) before every destructive write, so a
@@ -309,8 +323,9 @@ firmware they declare, and the mountpoints it needs), and
 takes the kernel from Alpine's `linux-lts`. An operator serves these two files to
 the boot infrastructure the controller's iPXE script points at.
 
-> **Status:** the inspector is feature-complete against contract v4.6 (incl. the
-> provisioning-complete and provision-failed callbacks, clean mode and inspect mode) and fully unit- and
+> **Status:** the inspector is feature-complete against contract v5 (incl. the
+> provisioning-complete and provision-failed callbacks, clean mode, inspect mode
+> and the `Generic` config drive) and fully unit- and
 > contract-tested. `make test-vm` smoke-boots the image in QEMU (Phase 1 only —
 > without a live callback the run stops after cmdline parsing).
 > End-to-end boot (PXE → inspect → provision
@@ -331,7 +346,9 @@ src/clean.rs        clean mode: zero both ends of every eligible disk and partit
 src/esp.rs          locate the EFI System Partition (GPT type GUID) on the target disk
 src/efiboot.rs      register the disk's UEFI boot entry over efivarfs (native efibootmgr)
 src/oem.rs          locate the COS_OEM partition on the target disk
-src/deploy.rs       whole-disk write + ESP loader check + COS_OEM mount/inject + reboot
+src/gpt.rs          GPT editing: move the backup header, add/remove a partition
+src/config_drive.rs the Generic layout's CIDATA config drive: place, find, meta-data
+src/deploy.rs       whole-disk write + ESP loader check + COS_OEM or config drive inject + reboot
 src/run.rs          the PID-1 two-phase pipeline
 src/main.rs         thin PID-1 entrypoint over run::run
 tests/contract.rs   golden-fixture report round-trip (shared with beskar7)

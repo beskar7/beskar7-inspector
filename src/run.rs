@@ -16,6 +16,7 @@
 //! poll GET /bootstrap (404/5xx = not ready)             client::fetch_bootstrap
 //! GET /network-data (404 = none, 409 = fail the host)    client::fetch_network_data
 //! write the digest-pinned image to the disk             deploy::write_image
+//! [generic] move the backup GPT, add the CIDATA drive   config_drive::add_partition
 //! re-read the partition table                           deploy::reread_partition_table
 //! locate the ESP on the target disk (UEFI boot only)    esp::find_esp_partition
 //! check its loader, write marker (+ startup.nsh)       deploy::prepare_esp
@@ -24,6 +25,9 @@
 //! locate COS_OEM on the target disk                     oem::find_oem_partition
 //! mount COS_OEM, inject 99_beskar7.yaml + provider-id   deploy::inject_oem_config
 //!   (+ network-data when the host has any)
+//! [generic, instead of COS_OEM] format CIDATA vfat      deploy::format_config_drive
+//! [generic] write user-data, meta-data, network-config  deploy::inject_config_drive
+//!   (on a failure after the drive was added            config_drive::discard)
 //! zero the user-data buffer                             drop(user_data)
 //! POST the provisioned-complete callback (202)          client::provisioned
 //! reboot(2)                                             deploy::reboot_now
@@ -43,8 +47,10 @@
 //! The bearer token lives in a [`Secret`](crate::secret::Secret) (redacted in
 //! `Debug`, zeroed on drop). The fetched bootstrap **user-data is the join
 //! secret**: it is held in a [`Zeroizing`] buffer, passed only to
-//! [`deploy::inject_oem_config`] (which writes it to the `0600` `COS_OEM` file),
-//! and explicitly dropped — zeroing it — before the reboot. The network data comes
+//! [`deploy::inject_oem_config`] (which writes it to the `0600` `COS_OEM` file)
+//! or, for `beskar7.layout=generic`, to [`deploy::inject_config_drive`] (the vfat
+//! `CIDATA` drive, which has no file modes), and explicitly dropped, which zeroes
+//! it, before the reboot. The network data comes
 //! from a Secret too and gets the same treatment. Nothing here logs the token, the
 //! user-data, the network data, or the full cmdline; [`RunError`] carries only
 //! non-secret module errors. At PID-1 start (non-dry-run) `mlockall` pins all
@@ -63,7 +69,8 @@ use zeroize::Zeroizing;
 
 use crate::clean::{self, CleanError};
 use crate::client::{CallbackClient, ClientError};
-use crate::cmdline::{BootMode, BootParams, CmdlineError};
+use crate::cmdline::{BootMode, BootParams, CmdlineError, ImageLayout};
+use crate::config_drive::{self, ConfigDriveError};
 use crate::deploy::{self, DeployError, OemArtifacts, Part};
 use crate::efiboot::{self, BootEntry, EfiBootError};
 use crate::esp::{self, EspError, EspPartition};
@@ -129,6 +136,9 @@ pub enum RunError {
     /// Locating the `COS_OEM` partition on the target disk failed.
     #[error(transparent)]
     Oem(#[from] OemError),
+    /// Placing or finding the `Generic` layout's config drive failed (v5 §9.5).
+    #[error(transparent)]
+    ConfigDrive(#[from] ConfigDriveError),
     /// A deploy step (write/re-read/mount/inject/reboot) failed.
     #[error(transparent)]
     Deploy(#[from] DeployError),
@@ -580,7 +590,9 @@ fn report_provision_failure(
 /// Run the destructive deploy steps in order — write the digest-pinned image,
 /// re-read the partition table, register the UEFI boot entry for the ESP, locate
 /// `COS_OEM`, inject the per-host config — each gated by the one before (§9.1
-/// step 5). The ESP step runs first so that its failure leaves no join secret on
+/// step 5). With `beskar7.layout=generic` the config drive replaces `COS_OEM`
+/// (v5 §9.5): it is added right after the write and discarded if a later step
+/// fails. The ESP step runs first so that its failure leaves no join secret on
 /// the disk. Returns the first failing step's [`RunError`]; the caller reports it
 /// through [`report_provision_failure`].
 fn run_deploy_steps(
@@ -594,8 +606,65 @@ fn run_deploy_steps(
         &params.target_digest,
         DEFAULT_MAX_IMAGE_BYTES,
     )?;
+    let ImageLayout::Generic { hostname } = &params.layout else {
+        log::info!(target: TARGET_DEPLOY, "re-reading the partition table of {}", target.dev_path());
+        deploy::reread_partition_table(target)?;
+        esp_step(target)?;
+        let oem_partition = oem::find_oem_partition(target)?;
+        log::info!(target: TARGET_DEPLOY, "writing the host config to COS_OEM");
+        deploy::inject_oem_config(&oem_partition, artifacts)?;
+        return Ok(());
+    };
+
+    // Generic (v5 §9.5): the config drive takes COS_OEM's place. It is added before
+    // the re-read so the kernel sees it, and discarded on any later failure.
+    log::info!(target: TARGET_DEPLOY, "adding the config drive to {}", target.dev_path());
+    let (block_size, placed) = config_drive::add_partition(target)?;
+    let deployed = deploy_config_drive(target, block_size, placed, hostname, artifacts);
+    if deployed.is_err() {
+        if let Err(e) = config_drive::discard(target, block_size, placed) {
+            log::warn!(target: TARGET_DEPLOY, "could not discard the config drive: {e}");
+        }
+    }
+    deployed
+}
+
+/// The `Generic` steps after the config drive was added: re-read, the ESP step,
+/// then format the drive and write its files (v5 §9.5 steps 3–5).
+fn deploy_config_drive(
+    target: &crate::target_disk::TargetDisk,
+    block_size: u64,
+    placed: crate::gpt::Placed,
+    hostname: &str,
+    artifacts: &OemArtifacts<'_>,
+) -> Result<(), RunError> {
     log::info!(target: TARGET_DEPLOY, "re-reading the partition table of {}", target.dev_path());
     deploy::reread_partition_table(target)?;
+    esp_step(target)?;
+    let drive = config_drive::find_partition(target, block_size, placed)?;
+    log::info!(target: TARGET_DEPLOY, "writing the host config to the config drive {}", drive.dev_path());
+    deploy::format_config_drive(&drive)?;
+    let meta_data = config_drive::meta_data(artifacts.provider_id, hostname);
+    deploy::inject_config_drive(
+        &drive,
+        &deploy::ConfigDriveArtifacts {
+            user_data: artifacts.user_data,
+            meta_data: &meta_data,
+            network_config: artifacts.network_data,
+        },
+    )?;
+    log::info!(
+        target: TARGET_DEPLOY,
+        "config drive written to {} ({} bytes)",
+        drive.dev_path(),
+        drive.size_bytes()
+    );
+    Ok(())
+}
+
+/// The ESP boot entry step shared by both layouts: it runs before any join secret
+/// is written, so its failure leaves none on the disk.
+fn esp_step(target: &crate::target_disk::TargetDisk) -> Result<(), RunError> {
     esp_boot_entry_step(
         std::path::Path::new(crate::probe::system::EFI_SYSFS_PATH).exists(),
         || esp::find_esp_partition(target),
@@ -618,11 +687,7 @@ fn run_deploy_steps(
                 efiboot::ensure_disk_boot_entry,
             )
         },
-    )?;
-    let oem_partition = oem::find_oem_partition(target)?;
-    log::info!(target: TARGET_DEPLOY, "writing the host config to COS_OEM");
-    deploy::inject_oem_config(&oem_partition, artifacts)?;
-    Ok(())
+    )
 }
 
 /// The ESP step of [`run_deploy_steps`], over injected `find` (locate the ESP) and
@@ -746,6 +811,16 @@ fn provision_failure_reason(e: &RunError) -> &'static str {
         // find_oem_partition failed — the freshly-written image had no locatable
         // COS_OEM partition to inject into.
         RunError::Oem(_) => "COS_OEM partition not found",
+        RunError::ConfigDrive(ConfigDriveError::Device(d)) => deploy_error_reason(d),
+        RunError::ConfigDrive(ConfigDriveError::Gpt {
+            source: crate::gpt::GptError::NoGpt,
+            ..
+        }) => "config drive needs a GPT image",
+        RunError::ConfigDrive(ConfigDriveError::Gpt {
+            source: crate::gpt::GptError::NoSpace,
+            ..
+        }) => "no space for the config drive",
+        RunError::ConfigDrive(_) => "config drive failed",
         RunError::NetworkData(ClientError::NetworkDataRefused) => "network data refused",
         RunError::NetworkData(_) => "network data fetch failed",
         // Only Disk/Deploy/Esp/Oem errors are reported, but keep the match total so a
@@ -794,11 +869,15 @@ fn deploy_error_reason(e: &DeployError) -> &'static str {
         | DeployError::Unmount { part, .. } => match part {
             Part::Esp => "ESP loader check failed",
             Part::Oem => "COS_OEM inject failed",
+            Part::ConfigDrive => "config drive failed",
         },
         DeployError::EspLoaderMissing { .. } | DeployError::EspLoaderCheck { .. } => {
             "ESP loader check failed"
         }
         DeployError::EspWrite { .. } => "ESP write failed",
+        DeployError::ConfigDriveFormat(_) | DeployError::ConfigDriveWrite(_) => {
+            "config drive failed"
+        }
         DeployError::ConfigWrite(_)
         | DeployError::ProviderIdWrite(_)
         | DeployError::NetworkDataWrite(_) => "COS_OEM inject failed",
@@ -1069,6 +1148,42 @@ mod tests {
             assert!(flags.contains(MsFlags::MS_NOSUID), "{mp} should be nosuid");
             assert!(flags.contains(MsFlags::MS_NOEXEC), "{mp} should be noexec");
         }
+    }
+
+    #[test]
+    fn config_drive_failures_have_their_own_reasons() {
+        use crate::config_drive::ConfigDriveError;
+        use crate::gpt::GptError;
+        let gpt = |source| {
+            RunError::ConfigDrive(ConfigDriveError::Gpt {
+                disk: "sda".into(),
+                source,
+            })
+        };
+        assert_eq!(
+            provision_failure_reason(&gpt(GptError::NoGpt)),
+            "config drive needs a GPT image"
+        );
+        assert_eq!(
+            provision_failure_reason(&gpt(GptError::NoSpace)),
+            "no space for the config drive"
+        );
+        assert_eq!(
+            provision_failure_reason(&gpt(GptError::NoFreeEntry)),
+            "config drive failed"
+        );
+        assert_eq!(
+            provision_failure_reason(&RunError::ConfigDrive(ConfigDriveError::NotFound {
+                disk: "sda".into()
+            })),
+            "config drive failed"
+        );
+        assert_eq!(
+            provision_failure_reason(&RunError::Deploy(DeployError::ConfigDriveWrite(
+                std::io::ErrorKind::Other.into()
+            ))),
+            "config drive failed"
+        );
     }
 
     #[test]
