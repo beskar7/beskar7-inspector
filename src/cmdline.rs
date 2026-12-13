@@ -45,8 +45,8 @@ const LAYOUT_KAIROS: &str = "kairos";
 const LAYOUT_GENERIC: &str = "generic";
 /// The cmdline key carrying the hostname of a `generic` layout.
 const HOSTNAME_KEY: &str = "beskar7.hostname";
-/// The longest Kubernetes object name, which `beskar7.hostname` carries.
-const MAX_HOSTNAME_LEN: usize = 253;
+/// The longest DNS label, which `beskar7.hostname` carries.
+const MAX_HOSTNAME_LEN: usize = 63;
 
 /// The cmdline key that selects the boot mode.
 const MODE_KEY: &str = "beskar7.mode";
@@ -160,7 +160,7 @@ pub enum CmdlineError {
     #[error("beskar7.layout is not a known layout")]
     InvalidLayout,
     /// `beskar7.layout=generic` without a valid `beskar7.hostname` (§5, fail closed).
-    #[error("beskar7.hostname is missing or not a Kubernetes object name")]
+    #[error("beskar7.hostname is missing or not a single DNS label")]
     InvalidHostname,
     /// `/proc/cmdline` could not be read.
     #[error("reading /proc/cmdline")]
@@ -324,7 +324,7 @@ fn parse_layout(
     }
 }
 
-/// Whether `h` is a Kubernetes object name (DNS subdomain): `[a-z0-9.-]`, alphanumeric at both ends.
+/// Whether `h` is a single DNS label: `[a-z0-9-]`, alphanumeric at both ends, no dots.
 fn valid_hostname(h: &str) -> bool {
     let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
     let bytes = h.as_bytes();
@@ -332,7 +332,7 @@ fn valid_hostname(h: &str) -> bool {
         && bytes.len() <= MAX_HOSTNAME_LEN
         && alnum(bytes[0])
         && alnum(bytes[bytes.len() - 1])
-        && bytes.iter().all(|&c| alnum(c) || c == b'-' || c == b'.')
+        && bytes.iter().all(|&c| alnum(c) || c == b'-')
 }
 
 /// Record a `beskar7.mode` value, refusing one that differs from an earlier one.
@@ -780,6 +780,7 @@ mod tests {
             "beskar7.layout=generic beskar7.hostname=Machine-01",
             "beskar7.layout=generic beskar7.hostname=-machine",
             "beskar7.layout=generic beskar7.hostname=machine_01",
+            "beskar7.layout=generic beskar7.hostname=machine.01",
         ] {
             let err = BootParams::parse(&format!("{} {extra}", minimal())).unwrap_err();
             assert!(
@@ -794,6 +795,18 @@ mod tests {
         ))
         .unwrap_err();
         assert!(matches!(err, CmdlineError::InvalidHostname));
+    }
+
+    #[test]
+    fn generic_layout_accepts_a_hostname_of_the_longest_dns_label() {
+        let longest = "a".repeat(MAX_HOSTNAME_LEN);
+        assert_eq!(longest.len(), 63);
+        let p = BootParams::parse(&format!(
+            "{} beskar7.layout=generic beskar7.hostname={longest}",
+            minimal()
+        ))
+        .unwrap();
+        assert_eq!(p.layout, ImageLayout::Generic { hostname: longest });
     }
 
     #[test]

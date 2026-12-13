@@ -16,7 +16,8 @@
 //! poll GET /bootstrap (404/5xx = not ready)             client::fetch_bootstrap
 //! GET /network-data (404 = none, 409 = fail the host)    client::fetch_network_data
 //! write the digest-pinned image to the disk             deploy::write_image
-//! [generic] move the backup GPT, add the CIDATA drive   config_drive::add_partition
+//! [generic] add the CIDATA drive (GPT: move the backup   config_drive::add_partition
+//!   header first; MBR: a free primary slot)
 //! re-read the partition table                           deploy::reread_partition_table
 //! locate the ESP on the target disk (UEFI boot only)    esp::find_esp_partition
 //! check its loader, write marker (+ startup.nsh)       deploy::prepare_esp
@@ -27,7 +28,8 @@
 //!   (+ network-data when the host has any)
 //! [generic, instead of COS_OEM] format CIDATA vfat      deploy::format_config_drive
 //! [generic] write user-data, meta-data, network-config  deploy::inject_config_drive
-//!   (on a failure after the drive was added            config_drive::discard)
+//!   (on a failure after the drive was added: zero it,  config_drive::discard
+//!   and remove its entry unless the unmount failed)
 //! zero the user-data buffer                             drop(user_data)
 //! POST the provisioned-complete callback (202)          client::provisioned
 //! reboot(2)                                             deploy::reboot_now
@@ -70,17 +72,20 @@ use zeroize::Zeroizing;
 use crate::clean::{self, CleanError};
 use crate::client::{CallbackClient, ClientError};
 use crate::cmdline::{BootMode, BootParams, CmdlineError, ImageLayout};
-use crate::config_drive::{self, ConfigDriveError};
+use crate::config_drive::{self, ConfigDriveError, DiscardEntry};
 use crate::deploy::{self, DeployError, OemArtifacts, Part};
 use crate::efiboot::{self, BootEntry, EfiBootError};
 use crate::esp::{self, EspError, EspPartition};
+use crate::gpt::GptError;
 use crate::image::DEFAULT_MAX_IMAGE_BYTES;
 use crate::logger::{
     self, format_bytes, TARGET_BOOT, TARGET_BOOTSTRAP, TARGET_CALLBACK, TARGET_CLEAN,
     TARGET_DEPLOY, TARGET_DISK, TARGET_ESP, TARGET_INSPECT, TARGET_NETWORK,
 };
+use crate::mbr::MbrError;
 use crate::net::{self, NetError};
 use crate::oem::{self, OemError};
+use crate::partition_table::TableError;
 use crate::probe;
 use crate::report::InspectionReport;
 use crate::target_disk::{self, DiskError, TargetDisk};
@@ -592,7 +597,7 @@ fn report_provision_failure(
 /// `COS_OEM`, inject the per-host config — each gated by the one before (§9.1
 /// step 5). With `beskar7.layout=generic` the config drive replaces `COS_OEM`
 /// (v5 §9.5): it is added right after the write and discarded if a later step
-/// fails. The ESP step runs first so that its failure leaves no join secret on
+/// fails ([`discard_entry_for`]). The ESP step runs first so that its failure leaves no join secret on
 /// the disk. Returns the first failing step's [`RunError`]; the caller reports it
 /// through [`report_provision_failure`].
 fn run_deploy_steps(
@@ -620,13 +625,26 @@ fn run_deploy_steps(
     // the re-read so the kernel sees it, and discarded on any later failure.
     log::info!(target: TARGET_DEPLOY, "adding the config drive to {}", target.dev_path());
     let (block_size, placed) = config_drive::add_partition(target)?;
-    let deployed = deploy_config_drive(target, block_size, placed, hostname, artifacts);
-    if deployed.is_err() {
-        if let Err(e) = config_drive::discard(target, block_size, placed) {
-            log::warn!(target: TARGET_DEPLOY, "could not discard the config drive: {e}");
-        }
+    let Err(failure) = deploy_config_drive(target, block_size, placed, hostname, artifacts) else {
+        return Ok(());
+    };
+    let entry = discard_entry_for(&failure);
+    if let Err(e) = config_drive::discard(target, block_size, placed, entry) {
+        log::warn!(target: TARGET_DEPLOY, "could not discard the config drive: {e}");
     }
-    deployed
+    Err(failure)
+}
+
+/// Whether the failure cleanup removes the config drive's table entry (§9.5 step
+/// 6): a failed unmount keeps it, so the release wipe can still find the partition.
+fn discard_entry_for(failure: &RunError) -> DiscardEntry {
+    match failure {
+        RunError::Deploy(DeployError::Unmount {
+            part: Part::ConfigDrive,
+            ..
+        }) => DiscardEntry::Keep,
+        _ => DiscardEntry::Remove,
+    }
 }
 
 /// The `Generic` steps after the config drive was added: re-read, the ESP step,
@@ -812,14 +830,7 @@ fn provision_failure_reason(e: &RunError) -> &'static str {
         // COS_OEM partition to inject into.
         RunError::Oem(_) => "COS_OEM partition not found",
         RunError::ConfigDrive(ConfigDriveError::Device(d)) => deploy_error_reason(d),
-        RunError::ConfigDrive(ConfigDriveError::Gpt {
-            source: crate::gpt::GptError::NoGpt,
-            ..
-        }) => "config drive needs a GPT image",
-        RunError::ConfigDrive(ConfigDriveError::Gpt {
-            source: crate::gpt::GptError::NoSpace,
-            ..
-        }) => "no space for the config drive",
+        RunError::ConfigDrive(ConfigDriveError::Table { source, .. }) => table_error_reason(source),
         RunError::ConfigDrive(_) => "config drive failed",
         RunError::NetworkData(ClientError::NetworkDataRefused) => "network data refused",
         RunError::NetworkData(_) => "network data fetch failed",
@@ -837,6 +848,21 @@ fn disk_error_reason(e: &DiskError) -> &'static str {
         DiskError::PinNotBlockDevice { .. } => "pinned target disk is not a block device",
         DiskError::PinNotWholeDisk { .. } => "pinned target disk is a partition",
         DiskError::PinIneligible { .. } => "pinned target disk is ineligible",
+    }
+}
+
+/// The reason for a config drive partition table failure; each one names the config drive.
+fn table_error_reason(e: &TableError) -> &'static str {
+    match e {
+        TableError::NoTable => "no partition table for the config drive",
+        TableError::Gpt(GptError::NoSpace) | TableError::Mbr(MbrError::NoSpace) => {
+            "no space for the config drive"
+        }
+        TableError::Mbr(MbrError::NoFreeSlot) => "no free MBR slot for the config drive",
+        TableError::Mbr(MbrError::DiskTooLarge) => {
+            "disk too large for the config drive on an MBR image"
+        }
+        _ => "config drive failed",
     }
 }
 
@@ -1153,25 +1179,42 @@ mod tests {
     #[test]
     fn config_drive_failures_have_their_own_reasons() {
         use crate::config_drive::ConfigDriveError;
-        use crate::gpt::GptError;
-        let gpt = |source| {
-            RunError::ConfigDrive(ConfigDriveError::Gpt {
+        let table = |source| {
+            RunError::ConfigDrive(ConfigDriveError::Table {
                 disk: "sda".into(),
                 source,
             })
         };
-        assert_eq!(
-            provision_failure_reason(&gpt(GptError::NoGpt)),
-            "config drive needs a GPT image"
-        );
-        assert_eq!(
-            provision_failure_reason(&gpt(GptError::NoSpace)),
-            "no space for the config drive"
-        );
-        assert_eq!(
-            provision_failure_reason(&gpt(GptError::NoFreeEntry)),
-            "config drive failed"
-        );
+        for (source, reason) in [
+            (
+                TableError::NoTable,
+                "no partition table for the config drive",
+            ),
+            (
+                TableError::Gpt(GptError::NoSpace),
+                "no space for the config drive",
+            ),
+            (
+                TableError::Mbr(MbrError::NoSpace),
+                "no space for the config drive",
+            ),
+            (
+                TableError::Mbr(MbrError::NoFreeSlot),
+                "no free MBR slot for the config drive",
+            ),
+            (
+                TableError::Mbr(MbrError::DiskTooLarge),
+                "disk too large for the config drive on an MBR image",
+            ),
+            (
+                TableError::Gpt(GptError::NoFreeEntry),
+                "config drive failed",
+            ),
+            (TableError::Gpt(GptError::BadGpt), "config drive failed"),
+        ] {
+            assert_eq!(provision_failure_reason(&table(source)), reason);
+            assert!(reason.contains("config drive"), "{reason}");
+        }
         assert_eq!(
             provision_failure_reason(&RunError::ConfigDrive(ConfigDriveError::NotFound {
                 disk: "sda".into()
@@ -1184,6 +1227,33 @@ mod tests {
             ))),
             "config drive failed"
         );
+    }
+
+    #[test]
+    fn only_a_failed_config_drive_unmount_keeps_the_entry() {
+        let unmount = |part| {
+            RunError::Deploy(DeployError::Unmount {
+                part,
+                path: "/run/beskar7-cidata".into(),
+                source: nix::errno::Errno::EBUSY,
+            })
+        };
+        assert_eq!(
+            discard_entry_for(&unmount(Part::ConfigDrive)),
+            DiscardEntry::Keep
+        );
+        assert_eq!(discard_entry_for(&unmount(Part::Esp)), DiscardEntry::Remove);
+        for failure in [
+            RunError::Deploy(DeployError::ConfigDriveWrite(
+                std::io::ErrorKind::Other.into(),
+            )),
+            RunError::Deploy(DeployError::ConfigDriveFormat(
+                std::io::ErrorKind::Other.into(),
+            )),
+            RunError::ConfigDrive(ConfigDriveError::NotFound { disk: "sda".into() }),
+        ] {
+            assert_eq!(discard_entry_for(&failure), DiscardEntry::Remove);
+        }
     }
 
     #[test]

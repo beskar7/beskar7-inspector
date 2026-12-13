@@ -90,15 +90,20 @@ parameters on the kernel cmdline. The inspector then runs two phases:
    the provisioned OS.
 
    With `beskar7.layout=generic` (v5, for Ubuntu, Debian or RHEL-like cloud
-   images) there is no `COS_OEM`. The inspector moves the image's backup GPT to
-   the end of the disk, adds an 8 MiB partition there, formats it vfat with the
-   label `CIDATA`, and writes `user-data` (the bootstrap data, verbatim),
+   images) there is no `COS_OEM`. The inspector adds an 8 MiB partition at the
+   end of the disk, formats it vfat with the label `CIDATA`, and writes `user-data` (the bootstrap data, verbatim),
    `meta-data` (`instance-id`, `provider-id` and `local-hostname` from
    `beskar7.hostname`) and `network-config` (the network data, when there is
    any) to it, which cloud-init's NoCloud datasource reads on first boot. The
-   space between the image and the drive stays free for `growpart`. Only GPT
-   images are supported; an MBR image fails the deploy. If a step after the
-   drive was added fails, the drive is zeroed and its GPT entry removed.
+   space between the image and the drive stays free for `growpart`. On a GPT
+   image the backup GPT moves to the end of the disk first, and the drive gets
+   a basic data entry named `CIDATA`. On an MBR image the drive takes a free
+   primary slot with type `0x0e`; an MBR image with no free primary slot, or on
+   a disk larger than MBR can address (2^32 sectors, 2 TiB with 512-byte
+   sectors), fails the deploy, so use a GPT image on such disks. An image with
+   neither table fails the deploy. If a step after the drive was added fails,
+   the drive is zeroed and its table entry removed; when the drive could not be
+   unmounted, the entry is kept so a release wipe still finds and zeroes it.
 
    The boot entry starts the removable-media loader for the inspector's
    architecture, `\EFI\BOOT\BOOTX64.EFI` on x86_64 and `\EFI\BOOT\BOOTAA64.EFI`
@@ -347,6 +352,8 @@ src/esp.rs          locate the EFI System Partition (GPT type GUID) on the targe
 src/efiboot.rs      register the disk's UEFI boot entry over efivarfs (native efibootmgr)
 src/oem.rs          locate the COS_OEM partition on the target disk
 src/gpt.rs          GPT editing: move the backup header, add/remove a partition
+src/mbr.rs          MBR editing: add/remove a primary partition at the end of the disk
+src/partition_table.rs  the image's GPT or MBR, for the config drive
 src/config_drive.rs the Generic layout's CIDATA config drive: place, find, meta-data
 src/deploy.rs       whole-disk write + ESP loader check + COS_OEM or config drive inject + reboot
 src/run.rs          the PID-1 two-phase pipeline

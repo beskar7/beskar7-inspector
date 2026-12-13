@@ -11,6 +11,9 @@
 //! boundary, which leaves the space between the image and the partition free for
 //! cloud-init's `growpart`.
 //!
+//! An MBR image is handled by [`crate::mbr`]; [`crate::partition_table`] picks
+//! between the two.
+//!
 //! Everything here works over any `Read + Write + Seek`, so it is unit-tested
 //! against in-memory disks. Opening the device and checking its identity is the
 //! caller's job ([`crate::config_drive`]).

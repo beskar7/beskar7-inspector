@@ -7,31 +7,37 @@
 //! `user-data`, `meta-data` and `network-config` to it.
 //!
 //! This module places and removes the partition ([`add_partition`],
-//! [`discard`]), maps it to the kernel partition the target disk exposes
+//! [`discard`], which keeps the table entry on request: [`DiscardEntry`]), maps it to the kernel partition the target disk exposes
 //! ([`find_partition`]), and renders `meta-data` ([`meta_data`]). Formatting and
 //! writing the files share the deploy step's private-mount machinery
 //! ([`crate::deploy::format_config_drive`], [`crate::deploy::inject_config_drive`]).
 //!
+//! The image carries a GPT or an MBR ([`PartitionTable`]). On GPT the backup
+//! header moves to the end of the disk first; on MBR the drive takes a free
+//! primary slot, and a disk over 2^32 sectors is refused ([`crate::mbr`]).
+//!
 //! ## Identity (§5 / §9.5 step 3)
 //! The whole disk is opened once and identity-checked against
-//! [`TargetDisk::dev_number`] before its GPT is changed, and the new partition is
-//! found among the target disk's own sysfs partitions by its GPT entry number, as
-//! [`crate::esp`] does for the ESP.
+//! [`TargetDisk::dev_number`] before its partition table is changed, and the new
+//! partition is found among the target disk's own sysfs partitions by its entry
+//! number (GPT entry or MBR primary slot), as [`crate::esp`] does for the ESP.
 //!
 //! ## Secret hygiene (§9)
 //! Nothing here handles the join secret. [`ConfigDriveError`] carries only the
 //! disk name and non-secret errors.
 
 use std::fs::{File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
 use serde::Serialize;
 
 use crate::deploy::{self, DeployError};
 use crate::esp::logical_block_size;
-use crate::gpt::{self, GptError, GptTable, NewPartition, Placed};
+use crate::gpt::{self, NewPartition, Placed};
+use crate::mbr::NewPrimary;
 use crate::oem::target_partitions;
+use crate::partition_table::{PartitionTable, TableError};
 use crate::probe::read_trimmed;
 use crate::target_disk::TargetDisk;
 
@@ -48,6 +54,8 @@ pub const CONFIG_DRIVE_ALIGN_BYTES: u64 = 1 << 20;
 pub const BASIC_DATA_TYPE_GUID: [u8; 16] = [
     0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
 ];
+/// The MBR type of the config drive: FAT16 with LBA. Informational, cloud-init finds the drive by label.
+pub const MBR_FAT16_LBA_TYPE: u8 = 0x0E;
 
 /// The config drive file holding the bootstrap user-data, verbatim.
 pub const USER_DATA_FILENAME: &str = "user-data";
@@ -65,7 +73,7 @@ pub struct ConfigDrive {
     pub dev_number: String,
     /// The disk's logical block size, the filesystem's sector size.
     pub block_size: u64,
-    /// The GPT entry [`add_partition`] wrote.
+    /// The table entry [`add_partition`] wrote.
     pub placed: Placed,
 }
 
@@ -87,14 +95,14 @@ pub enum ConfigDriveError {
     /// Opening or identity-checking the whole disk failed.
     #[error(transparent)]
     Device(#[from] DeployError),
-    /// Reading or changing the GPT failed (see [`GptError`]).
+    /// Reading or changing the partition table failed (see [`TableError`]).
     #[error("config drive on target disk {disk:?}")]
-    Gpt {
+    Table {
         /// The target disk kernel name.
         disk: String,
         /// What went wrong with the table.
         #[source]
-        source: GptError,
+        source: TableError,
     },
     /// Drawing the partition's unique GUID, zeroing it, or flushing the disk failed.
     #[error("config drive I/O on target disk {disk:?}")]
@@ -140,37 +148,51 @@ pub fn meta_data(provider_id: &str, hostname: &str) -> Vec<u8> {
     bytes
 }
 
-/// Move the backup GPT of the freshly-written image to the end of `target`, add
-/// the config drive partition there, zero its range, and flush (§9.5 steps 1–2).
+/// Add the config drive partition at the end of `target`, zero its range, and
+/// flush (§9.5 steps 1-2). On GPT the image's backup header moves to the end first.
 pub fn add_partition(target: &TargetDisk) -> Result<(u64, Placed), ConfigDriveError> {
-    let disk = target.kname.clone();
-    let io_err = |source| ConfigDriveError::Io {
-        disk: disk.clone(),
-        source,
-    };
-    let gpt_err = |source| ConfigDriveError::Gpt {
-        disk: disk.clone(),
-        source,
-    };
+    let disk = target.kname.as_str();
     let mut dev = open_target(target)?;
     let block_size = logical_block_size(Path::new(SYSFS_BLOCK), &target.kname);
-
-    let mut table = GptTable::read(&mut dev, block_size, target.size_bytes).map_err(gpt_err)?;
-    table.relocate_backup().map_err(gpt_err)?;
-    let placed = table
-        .add_partition(&NewPartition {
-            type_guid: BASIC_DATA_TYPE_GUID,
-            unique_guid: random_guid().map_err(io_err)?,
-            name: CONFIG_DRIVE_LABEL,
-            min_bytes: CONFIG_DRIVE_MIN_BYTES,
-            align_bytes: CONFIG_DRIVE_ALIGN_BYTES,
-        })
-        .map_err(gpt_err)?;
-    // Zeroed first, so nothing a previous tenant left there survives the format.
-    gpt::zero_range(&mut dev, block_size, placed.first_lba, placed.last_lba).map_err(io_err)?;
-    table.write(&mut dev).map_err(gpt_err)?;
-    dev.sync_all().map_err(io_err)?;
+    let unique_guid = random_guid().map_err(|e| EditError::Io(e).on(disk))?;
+    let placed = add_partition_on(&mut dev, block_size, target.size_bytes, unique_guid)
+        .map_err(|e| e.on(disk))?;
+    dev.sync_all().map_err(|e| EditError::Io(e).on(disk))?;
     Ok((block_size, placed))
+}
+
+/// [`add_partition`] over any disk of `disk_bytes`, without the identity check or the flush.
+fn add_partition_on<D: Read + Write + Seek>(
+    dev: &mut D,
+    block_size: u64,
+    disk_bytes: u64,
+    unique_guid: [u8; 16],
+) -> Result<Placed, EditError> {
+    let mut table = PartitionTable::read(dev, block_size, disk_bytes)?;
+    let placed = match &mut table {
+        PartitionTable::Gpt(gpt) => {
+            gpt.relocate_backup().map_err(TableError::from)?;
+            gpt.add_partition(&NewPartition {
+                type_guid: BASIC_DATA_TYPE_GUID,
+                unique_guid,
+                name: CONFIG_DRIVE_LABEL,
+                min_bytes: CONFIG_DRIVE_MIN_BYTES,
+                align_bytes: CONFIG_DRIVE_ALIGN_BYTES,
+            })
+            .map_err(TableError::from)?
+        }
+        PartitionTable::Mbr(mbr) => mbr
+            .add_partition(&NewPrimary {
+                part_type: MBR_FAT16_LBA_TYPE,
+                min_bytes: CONFIG_DRIVE_MIN_BYTES,
+                align_bytes: CONFIG_DRIVE_ALIGN_BYTES,
+            })
+            .map_err(TableError::from)?,
+    };
+    // Zeroed first, so nothing a previous tenant left there survives the format.
+    gpt::zero_range(dev, block_size, placed.first_lba, placed.last_lba).map_err(EditError::Io)?;
+    table.write(dev)?;
+    Ok(placed)
 }
 
 /// The kernel partition of `target` whose number is `placed`'s entry, after the
@@ -209,30 +231,71 @@ fn find_partition_in(
         })
 }
 
-/// Zero the config drive's range and remove its GPT entry after a failed deploy
-/// (§9.5 step 6), so neither the join secret nor an empty drive is left behind.
+/// Whether [`discard`] removes the config drive's table entry after zeroing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscardEntry {
+    /// Zero the range, then delete the entry: the drive is gone.
+    Remove,
+    /// Zero the range but keep the entry, because the drive may still be mounted,
+    /// so the release wipe (§9.3) can find the partition and zero it again.
+    Keep,
+}
+
+/// Zero the config drive's range and, per `entry`, remove its table entry after a
+/// failed deploy (§9.5 step 6), so neither the join secret nor an empty drive is
+/// left behind. A failed zeroing returns before the entry is touched.
 pub fn discard(
     target: &TargetDisk,
     block_size: u64,
     placed: Placed,
+    entry: DiscardEntry,
 ) -> Result<(), ConfigDriveError> {
-    let disk = target.kname.clone();
+    let disk = target.kname.as_str();
     let mut dev = open_target(target)?;
-    gpt::zero_range(&mut dev, block_size, placed.first_lba, placed.last_lba).map_err(|source| {
-        ConfigDriveError::Io {
-            disk: disk.clone(),
-            source,
-        }
-    })?;
-    let gpt_err = |source| ConfigDriveError::Gpt {
-        disk: disk.clone(),
-        source,
-    };
-    let mut table = GptTable::read(&mut dev, block_size, target.size_bytes).map_err(gpt_err)?;
+    discard_on(&mut dev, block_size, target.size_bytes, placed, entry).map_err(|e| e.on(disk))?;
+    dev.sync_all().map_err(|e| EditError::Io(e).on(disk))
+}
+
+/// [`discard`] over any disk of `disk_bytes`, without the identity check or the flush.
+fn discard_on<D: Read + Write + Seek>(
+    dev: &mut D,
+    block_size: u64,
+    disk_bytes: u64,
+    placed: Placed,
+    entry: DiscardEntry,
+) -> Result<(), EditError> {
+    gpt::zero_range(dev, block_size, placed.first_lba, placed.last_lba).map_err(EditError::Io)?;
+    if entry == DiscardEntry::Keep {
+        return Ok(());
+    }
+    let mut table = PartitionTable::read(dev, block_size, disk_bytes)?;
     table.remove_partition(placed.number);
-    table.write(&mut dev).map_err(gpt_err)?;
-    dev.sync_all()
-        .map_err(|source| ConfigDriveError::Io { disk, source })
+    table.write(dev)?;
+    Ok(())
+}
+
+/// A failed disk edit, before it is tagged with the disk name.
+#[derive(Debug)]
+enum EditError {
+    Io(std::io::Error),
+    Table(TableError),
+}
+
+impl From<TableError> for EditError {
+    fn from(e: TableError) -> Self {
+        EditError::Table(e)
+    }
+}
+
+impl EditError {
+    /// The [`ConfigDriveError`] for this failure on target disk `disk`.
+    fn on(self, disk: &str) -> ConfigDriveError {
+        let disk = disk.to_string();
+        match self {
+            EditError::Io(source) => ConfigDriveError::Io { disk, source },
+            EditError::Table(source) => ConfigDriveError::Table { disk, source },
+        }
+    }
 }
 
 /// Open the whole target disk read-write and check it is the selected device (§5).
@@ -265,6 +328,10 @@ fn random_guid() -> std::io::Result<[u8; 16]> {
 mod tests {
     use super::*;
     use crate::probe::testutil::{write, Scratch};
+    use std::io::Cursor;
+
+    const MIB: u64 = 1 << 20;
+    const GUID: [u8; 16] = [0x11; 16];
 
     const PLACED: Placed = Placed {
         number: 3,
@@ -324,5 +391,85 @@ mod tests {
             find_partition_in(s.path(), "sda", 512, PLACED),
             Err(ConfigDriveError::NotFound { .. })
         ));
+    }
+
+    /// Whether every byte of `placed`'s range on `disk` is zero.
+    fn range_is_zero(disk: &[u8], block_size: u64, placed: Placed) -> bool {
+        let from = (placed.first_lba * block_size) as usize;
+        let to = ((placed.last_lba + 1) * block_size) as usize;
+        disk[from..to].iter().all(|&b| b == 0)
+    }
+
+    /// Fill `placed`'s range with a stand-in for the drive's files.
+    fn scribble(disk: &mut [u8], block_size: u64, placed: Placed) {
+        let from = (placed.first_lba * block_size) as usize;
+        let to = ((placed.last_lba + 1) * block_size) as usize;
+        disk[from..to].fill(0xAB);
+    }
+
+    /// The entry number of the drive in `disk`'s table, if it is still there.
+    fn entry_after(disk: &mut [u8], block_size: u64, disk_bytes: u64) -> Option<u32> {
+        let mut probe = disk.to_vec();
+        let placed =
+            add_partition_on(&mut Cursor::new(&mut probe), block_size, disk_bytes, GUID).ok()?;
+        Some(placed.number)
+    }
+
+    #[test]
+    fn adds_the_drive_to_a_gpt_and_to_an_mbr_image() {
+        for bs in [512u64, 4096] {
+            let size = 64 * MIB;
+            let mut gpt = crate::gpt::tests::disk_with_image(
+                bs,
+                32 * MIB,
+                size,
+                &[(MIB / bs, (16 * MIB) / bs)],
+            );
+            let mut mbr =
+                crate::mbr::tests::disk_with_mbr(size, &[(0x83, MIB / bs, (16 * MIB) / bs)]);
+            for disk in [&mut gpt, &mut mbr] {
+                let placed =
+                    add_partition_on(&mut Cursor::new(&mut *disk), bs, size, GUID).unwrap();
+                assert_eq!(placed.number, 2, "block size {bs}");
+                assert_eq!(placed.first_lba % (CONFIG_DRIVE_ALIGN_BYTES / bs), 0);
+                assert!(range_is_zero(disk, bs, placed));
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_without_a_partition_table_is_refused() {
+        let mut blank = vec![0u8; 64 * MIB as usize];
+        assert!(matches!(
+            add_partition_on(&mut Cursor::new(&mut blank), 512, 64 * MIB, GUID),
+            Err(EditError::Table(TableError::NoTable))
+        ));
+    }
+
+    #[test]
+    fn discard_zeroes_the_range_and_removes_or_keeps_the_entry() {
+        let size = 64 * MIB;
+        let images = [
+            crate::gpt::tests::disk_with_image(512, 32 * MIB, size, &[(2048, 4096)]),
+            crate::mbr::tests::disk_with_mbr(size, &[(0x83, 2048, 4096)]),
+        ];
+        for image in images {
+            for entry in [DiscardEntry::Remove, DiscardEntry::Keep] {
+                let mut disk = image.clone();
+                let placed =
+                    add_partition_on(&mut Cursor::new(&mut disk), 512, size, GUID).unwrap();
+                scribble(&mut disk, 512, placed);
+
+                discard_on(&mut Cursor::new(&mut disk), 512, size, placed, entry).unwrap();
+
+                assert!(range_is_zero(&disk, 512, placed), "{entry:?}");
+                // With the entry kept, slot 2 is taken and the next drive lands in slot 3.
+                let next = entry_after(&mut disk, 512, size);
+                match entry {
+                    DiscardEntry::Remove => assert_eq!(next, Some(placed.number)),
+                    DiscardEntry::Keep => assert_ne!(next, Some(placed.number)),
+                }
+            }
+        }
     }
 }

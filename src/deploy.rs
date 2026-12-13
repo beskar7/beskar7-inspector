@@ -102,7 +102,7 @@ use crate::config_drive::{
 };
 use crate::esp::EspPartition;
 use crate::image::{ImageError, ImageFetcher, Sha256Digest};
-use crate::logger::TARGET_IMAGE;
+use crate::logger::{TARGET_DEPLOY, TARGET_IMAGE};
 use crate::oem::OemPartition;
 use crate::target_disk::TargetDisk;
 
@@ -886,10 +886,23 @@ fn mount_write_unmount(
     };
     let _ = fs::remove_dir(mnt); // best-effort tidy of the (now-empty) mountpoint
 
-    // Surface the write failure first (more informative), then any unmount failure.
-    written?;
-    unmount?;
-    Ok(())
+    unmount_failure_first(written, unmount)
+}
+
+/// Combine the write and unmount outcomes. A failed unmount wins, because it
+/// changes the cleanup: a config drive that may still be mounted keeps its table
+/// entry (contract v5 §9.5 step 6). The write error it hides is logged.
+fn unmount_failure_first(
+    written: Result<(), DeployError>,
+    unmount: Result<(), DeployError>,
+) -> Result<(), DeployError> {
+    match (written, unmount) {
+        (Err(write), Err(unmount)) => {
+            log::warn!(target: TARGET_DEPLOY, "the unmount failed after an earlier error: {write}");
+            Err(unmount)
+        }
+        (written, unmount) => written.and(unmount),
+    }
 }
 
 /// Parse a `"major:minor"` string (as `/sys/block/.../dev` renders it) into a
@@ -1313,6 +1326,35 @@ mod tests {
     #[test]
     fn fat_label_is_space_padded_to_eleven_bytes() {
         assert_eq!(&fat_label("CIDATA"), b"CIDATA     ");
+    }
+
+    #[test]
+    fn a_failed_unmount_wins_over_a_failed_write() {
+        let write = || {
+            Err(DeployError::ConfigDriveWrite(
+                std::io::ErrorKind::Other.into(),
+            ))
+        };
+        let unmount = || {
+            Err(DeployError::Unmount {
+                part: Part::ConfigDrive,
+                path: CONFIG_DRIVE_MOUNT.mountpoint.into(),
+                source: nix::errno::Errno::EBUSY,
+            })
+        };
+        assert!(matches!(
+            unmount_failure_first(write(), unmount()),
+            Err(DeployError::Unmount { .. })
+        ));
+        assert!(matches!(
+            unmount_failure_first(Ok(()), unmount()),
+            Err(DeployError::Unmount { .. })
+        ));
+        assert!(matches!(
+            unmount_failure_first(write(), Ok(())),
+            Err(DeployError::ConfigDriveWrite(_))
+        ));
+        assert!(unmount_failure_first(Ok(()), Ok(())).is_ok());
     }
 
     #[test]
