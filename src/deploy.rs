@@ -96,9 +96,13 @@ use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use nix::sys::reboot::{reboot, RebootMode};
 use nix::sys::stat::{makedev, mknod, Mode, SFlag};
 
+use crate::config_drive::{
+    ConfigDrive, CONFIG_DRIVE_LABEL, META_DATA_FILENAME, NETWORK_CONFIG_FILENAME,
+    USER_DATA_FILENAME,
+};
 use crate::esp::EspPartition;
 use crate::image::{ImageError, ImageFetcher, Sha256Digest};
-use crate::logger::TARGET_IMAGE;
+use crate::logger::{TARGET_DEPLOY, TARGET_IMAGE};
 use crate::oem::OemPartition;
 use crate::target_disk::TargetDisk;
 
@@ -169,6 +173,8 @@ pub enum Part {
     Oem,
     /// The EFI System Partition (loader check + `startup.nsh` fallback).
     Esp,
+    /// The `CIDATA` config drive of the `Generic` layout (contract v5 §9.5).
+    ConfigDrive,
 }
 
 impl fmt::Display for Part {
@@ -176,6 +182,7 @@ impl fmt::Display for Part {
         f.write_str(match self {
             Part::Oem => "COS_OEM",
             Part::Esp => "ESP",
+            Part::ConfigDrive => "CIDATA",
         })
     }
 }
@@ -190,6 +197,19 @@ struct PrivateMount {
     fstype: &'static str,
     data: Option<&'static str>,
     read_only: bool,
+}
+
+/// The options every private mount carries, by the names the contract uses (§9.1 5.3, §9.5 step 3).
+pub const MOUNT_OPTIONS: [&str; 3] = ["nodev", "nosuid", "noexec"];
+
+/// The mount flag for a [`MOUNT_OPTIONS`] name.
+fn mount_option_flag(option: &str) -> MsFlags {
+    match option {
+        "nodev" => MsFlags::MS_NODEV,
+        "nosuid" => MsFlags::MS_NOSUID,
+        "noexec" => MsFlags::MS_NOEXEC,
+        _ => MsFlags::empty(),
+    }
 }
 
 /// `COS_OEM` is ext2/3/4, which the ext4 driver mounts.
@@ -210,6 +230,16 @@ const ESP_MOUNT: PrivateMount = PrivateMount {
     part: Part::Esp,
     node: "/run/beskar7-esp.dev",
     mountpoint: "/run/beskar7-esp",
+    fstype: "vfat",
+    data: Some("codepage=437,iocharset=ascii"),
+    read_only: false,
+};
+
+/// The config drive is vfat, mounted like the ESP (contract v5 §9.5 step 3).
+const CONFIG_DRIVE_MOUNT: PrivateMount = PrivateMount {
+    part: Part::ConfigDrive,
+    node: "/run/beskar7-cidata.dev",
+    mountpoint: "/run/beskar7-cidata",
     fstype: "vfat",
     data: Some("codepage=437,iocharset=ascii"),
     read_only: false,
@@ -365,6 +395,13 @@ pub enum DeployError {
         #[source]
         source: std::io::Error,
     },
+    /// Formatting the config drive as vfat failed (contract v5 §9.5 step 3).
+    #[error("formatting the config drive")]
+    ConfigDriveFormat(#[source] std::io::Error),
+    /// Writing or flushing a config drive file failed (contract v5 §9.5 step 4).
+    /// The source is an I/O error only, never the file contents.
+    #[error("writing the config drive")]
+    ConfigDriveWrite(#[source] std::io::Error),
     /// Unmounting a partition failed.
     #[error("unmounting {part} at {path}")]
     Unmount {
@@ -646,6 +683,137 @@ fn remove_oem_artifacts(mount_dir: &Path) {
     let _ = fs::remove_file(artifact_dir.join(OEM_NETWORK_DATA_FILENAME));
 }
 
+/// What [`inject_config_drive`] writes to the config drive. No `Debug`: `user_data`
+/// is the join secret.
+pub struct ConfigDriveArtifacts<'a> {
+    /// The CAPI bootstrap user-data, written as `user-data`.
+    pub user_data: &'a [u8],
+    /// The rendered [`crate::config_drive::MetaData`], written as `meta-data`.
+    pub meta_data: &'a [u8],
+    /// The `/network-data` bytes, written as `network-config` when present.
+    pub network_config: Option<&'a [u8]>,
+}
+
+/// Format the config drive as vfat labelled `CIDATA` (contract v5 §9.5 step 3),
+/// through a private node bound to its enumerated `major:minor` and identity-checked
+/// once opened, so nothing but the enumerated partition is formatted.
+pub fn format_config_drive(drive: &ConfigDrive) -> Result<(), DeployError> {
+    let dev = drive.dev_path();
+    let node = make_private_node(&CONFIG_DRIVE_MOUNT, &dev, &drive.dev_number)?;
+    let result = format_node(node, &dev, drive);
+    let _ = fs::remove_file(node);
+    result
+}
+
+/// Open `node`, check it is `drive`, and write a fresh vfat filesystem on it.
+fn format_node(node: &Path, dev: &str, drive: &ConfigDrive) -> Result<(), DeployError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(node)
+        .map_err(|source| DeployError::OpenTarget {
+            path: dev.to_string(),
+            source,
+        })?;
+    verify_node_identity(&file, dev, &drive.dev_number)?;
+    let format = VfatFormat {
+        block_size: drive.block_size,
+        size_bytes: drive.size_bytes(),
+        volume_id: drive.volume_id,
+    };
+    format_vfat(&mut file, &format).map_err(DeployError::ConfigDriveFormat)?;
+    file.sync_all().map_err(DeployError::ConfigDriveFormat)
+}
+
+/// The geometry and serial of the vfat filesystem [`format_vfat`] writes.
+#[derive(Clone, Copy, Debug)]
+struct VfatFormat {
+    /// The sector size, the disk's logical block size.
+    block_size: u64,
+    /// The filesystem size.
+    size_bytes: u64,
+    /// The FAT volume serial, unique per drive.
+    volume_id: u32,
+}
+
+/// Write a vfat filesystem labelled `CIDATA` over `format.size_bytes` of `dev`.
+/// Generic over the device so it is tested in memory.
+fn format_vfat<D: std::io::Read + std::io::Write + std::io::Seek>(
+    dev: &mut D,
+    format: &VfatFormat,
+) -> std::io::Result<()> {
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    let sector = u16::try_from(format.block_size).map_err(|_| invalid())?;
+    let sectors = u32::try_from(format.size_bytes / format.block_size).map_err(|_| invalid())?;
+    let options = fatfs::FormatVolumeOptions::new()
+        .bytes_per_sector(sector)
+        .total_sectors(sectors)
+        .volume_id(format.volume_id)
+        .volume_label(fat_label(CONFIG_DRIVE_LABEL));
+    fatfs::format_volume(dev, options)
+}
+
+/// `label` as the 11-byte, space-padded FAT volume label.
+fn fat_label(label: &str) -> [u8; 11] {
+    let mut out = [b' '; 11];
+    for (o, b) in out.iter_mut().zip(label.bytes()) {
+        *o = b;
+    }
+    out
+}
+
+/// Mount the formatted config drive, write the [`ConfigDriveArtifacts`], and
+/// unmount (contract v5 §9.5 steps 3–5). The drive is **always unmounted before
+/// returning**, with the partial files removed first on failure (§9.5 step 6). vfat
+/// has no modes, so the files carry the mount's; the drive is only readable by
+/// whoever can mount it (beskar7's `SECURITY.md`, contract v5 §9.5 step 4).
+pub fn inject_config_drive(
+    drive: &ConfigDrive,
+    artifacts: &ConfigDriveArtifacts<'_>,
+) -> Result<(), DeployError> {
+    with_private_mount(
+        &CONFIG_DRIVE_MOUNT,
+        &drive.dev_path(),
+        &drive.dev_number,
+        |mnt| {
+            let written = write_config_drive_files(mnt, artifacts);
+            if written.is_err() {
+                remove_config_drive_files(mnt);
+            }
+            written
+        },
+    )
+}
+
+/// Write each config drive file, then `fsync` the root directory.
+fn write_config_drive_files(
+    mount_dir: &Path,
+    artifacts: &ConfigDriveArtifacts<'_>,
+) -> Result<(), DeployError> {
+    write_synced(&mount_dir.join(USER_DATA_FILENAME), artifacts.user_data)
+        .map_err(DeployError::ConfigDriveWrite)?;
+    write_synced(&mount_dir.join(META_DATA_FILENAME), artifacts.meta_data)
+        .map_err(DeployError::ConfigDriveWrite)?;
+    if let Some(network_config) = artifacts.network_config {
+        write_synced(&mount_dir.join(NETWORK_CONFIG_FILENAME), network_config)
+            .map_err(DeployError::ConfigDriveWrite)?;
+    }
+    File::open(mount_dir)
+        .and_then(|d| d.sync_all())
+        .map_err(DeployError::ConfigDriveWrite)
+}
+
+/// Remove the partial config drive files after a failed write, before the unmount.
+fn remove_config_drive_files(mount_dir: &Path) {
+    for name in [
+        USER_DATA_FILENAME,
+        META_DATA_FILENAME,
+        NETWORK_CONFIG_FILENAME,
+    ] {
+        let _ = fs::remove_file(mount_dir.join(name));
+    }
+}
+
 /// Mount the partition `dev` (enumerated as `dev_number`) per `spec`, run `write`
 /// against the mount root, and unmount. Shared by [`prepare_esp`] and
 /// [`inject_oem_config`]; always removes the private device node afterward.
@@ -655,6 +823,18 @@ fn with_private_mount(
     dev_number: &str,
     write: impl FnOnce(&Path) -> Result<(), DeployError>,
 ) -> Result<(), DeployError> {
+    let node = make_private_node(spec, dev, dev_number)?;
+    let result = mount_write_unmount(spec, node, dev, write);
+    let _ = fs::remove_file(node); // remove the private node after the mount lifetime
+    result
+}
+
+/// Create `spec`'s private block node for the partition `dev`, enumerated as `dev_number`.
+fn make_private_node(
+    spec: &PrivateMount,
+    dev: &str,
+    dev_number: &str,
+) -> Result<&'static Path, DeployError> {
     let devnum = parse_dev_number(dev_number).ok_or_else(|| DeployError::BadDeviceNumber {
         dev: dev.to_string(),
     })?;
@@ -679,10 +859,7 @@ fn with_private_mount(
         dev: dev.to_string(),
         source,
     })?;
-
-    let result = mount_write_unmount(spec, node, dev, write);
-    let _ = fs::remove_file(node); // remove the private node after the mount lifetime
-    result
+    Ok(node)
 }
 
 /// The mount → write → unmount core, factored out so [`with_private_mount`] always
@@ -704,7 +881,11 @@ fn mount_write_unmount(
     // nodev,nosuid,noexec: COS_OEM gets config, the ESP the marker and the
     // startup.nsh script — never device nodes, setuid binaries, or executables
     // (§9.1 5.3).
-    let mut flags = MsFlags::MS_NODEV | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC;
+    let mut flags = MOUNT_OPTIONS
+        .iter()
+        .fold(MsFlags::empty(), |flags, option| {
+            flags | mount_option_flag(option)
+        });
     if spec.read_only {
         flags |= MsFlags::MS_RDONLY;
     }
@@ -737,10 +918,25 @@ fn mount_write_unmount(
     };
     let _ = fs::remove_dir(mnt); // best-effort tidy of the (now-empty) mountpoint
 
-    // Surface the write failure first (more informative), then any unmount failure.
-    written?;
-    unmount?;
-    Ok(())
+    mount_outcome(spec.part, written, unmount)
+}
+
+/// Combine the write and unmount outcomes of a mount of `part`. On the config
+/// drive a failed unmount wins, because it changes the cleanup: a drive that may
+/// still be mounted keeps its table entry (contract v5 §9.5 step 6), and the write
+/// error it hides is logged. The ESP and `COS_OEM` keep reporting the write error first.
+fn mount_outcome(
+    part: Part,
+    written: Result<(), DeployError>,
+    unmount: Result<(), DeployError>,
+) -> Result<(), DeployError> {
+    match (part, written, unmount) {
+        (Part::ConfigDrive, Err(write), Err(unmount)) => {
+            log::warn!(target: TARGET_DEPLOY, "the unmount failed after an earlier error: {write}");
+            Err(unmount)
+        }
+        (_, written, unmount) => written.and(unmount),
+    }
 }
 
 /// Parse a `"major:minor"` string (as `/sys/block/.../dev` renders it) into a
@@ -1148,6 +1344,129 @@ pub fn power_off_now() -> DeployError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_a_cidata_vfat_volume_for_512_and_4k_sectors() {
+        for bs in [512u64, 4096] {
+            let size = 8u64 << 20;
+            let mut disk = std::io::Cursor::new(vec![0u8; size as usize]);
+            let format = VfatFormat {
+                block_size: bs,
+                size_bytes: size,
+                volume_id: 0x1122_3344,
+            };
+            format_vfat(&mut disk, &format).unwrap();
+            let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new()).unwrap();
+            assert_eq!(fs.volume_label(), CONFIG_DRIVE_LABEL);
+            assert_eq!(
+                fs.volume_id(),
+                format.volume_id,
+                "the serial is unique per drive"
+            );
+            assert_eq!(fs.stats().unwrap().cluster_size() as u64 % bs, 0);
+        }
+    }
+
+    #[test]
+    fn every_mount_option_maps_to_its_flag() {
+        let flags = MOUNT_OPTIONS
+            .iter()
+            .map(|o| mount_option_flag(o))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            flags,
+            [MsFlags::MS_NODEV, MsFlags::MS_NOSUID, MsFlags::MS_NOEXEC]
+        );
+    }
+
+    #[test]
+    fn fat_label_is_space_padded_to_eleven_bytes() {
+        assert_eq!(&fat_label("CIDATA"), b"CIDATA     ");
+    }
+
+    #[test]
+    fn a_failed_unmount_wins_over_a_failed_write_on_the_config_drive_only() {
+        let write = || {
+            Err(DeployError::ConfigDriveWrite(
+                std::io::ErrorKind::Other.into(),
+            ))
+        };
+        let unmount = |part| {
+            Err(DeployError::Unmount {
+                part,
+                path: CONFIG_DRIVE_MOUNT.mountpoint.into(),
+                source: nix::errno::Errno::EBUSY,
+            })
+        };
+        let cidata = Part::ConfigDrive;
+        assert!(matches!(
+            mount_outcome(cidata, write(), unmount(cidata)),
+            Err(DeployError::Unmount { .. })
+        ));
+        assert!(matches!(
+            mount_outcome(cidata, Ok(()), unmount(cidata)),
+            Err(DeployError::Unmount { .. })
+        ));
+        assert!(matches!(
+            mount_outcome(cidata, write(), Ok(())),
+            Err(DeployError::ConfigDriveWrite(_))
+        ));
+        assert!(mount_outcome(cidata, Ok(()), Ok(())).is_ok());
+
+        // Kairos keeps the order main had: the write error is the more informative one.
+        for part in [Part::Esp, Part::Oem] {
+            assert!(
+                matches!(
+                    mount_outcome(part, write(), unmount(part)),
+                    Err(DeployError::ConfigDriveWrite(_))
+                ),
+                "{part:?}"
+            );
+            assert!(matches!(
+                mount_outcome(part, Ok(()), unmount(part)),
+                Err(DeployError::Unmount { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn config_drive_files_are_written_and_network_config_only_when_present() {
+        let s = crate::probe::testutil::Scratch::new("cidata-files");
+        let artifacts = ConfigDriveArtifacts {
+            user_data: b"#cloud-config\n",
+            meta_data: b"{}\n",
+            network_config: None,
+        };
+        write_config_drive_files(s.path(), &artifacts).unwrap();
+        assert_eq!(
+            fs::read(s.path().join(USER_DATA_FILENAME)).unwrap(),
+            b"#cloud-config\n"
+        );
+        assert_eq!(
+            fs::read(s.path().join(META_DATA_FILENAME)).unwrap(),
+            b"{}\n"
+        );
+        assert!(!s.path().join(NETWORK_CONFIG_FILENAME).exists());
+
+        let with_network = ConfigDriveArtifacts {
+            network_config: Some(b"version: 2\n"),
+            ..artifacts
+        };
+        write_config_drive_files(s.path(), &with_network).unwrap();
+        assert_eq!(
+            fs::read(s.path().join(NETWORK_CONFIG_FILENAME)).unwrap(),
+            b"version: 2\n"
+        );
+
+        remove_config_drive_files(s.path());
+        for name in [
+            USER_DATA_FILENAME,
+            META_DATA_FILENAME,
+            NETWORK_CONFIG_FILENAME,
+        ] {
+            assert!(!s.path().join(name).exists(), "{name} left behind");
+        }
+    }
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
