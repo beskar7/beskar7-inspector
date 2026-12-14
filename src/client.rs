@@ -59,6 +59,9 @@ use crate::secret::Secret;
 /// How many times each request is attempted before giving up (1 initial try plus
 /// retries on transient failures).
 const MAX_ATTEMPTS: u32 = 5;
+/// Attempts for the terminal reports (provisioned, cleaned and their failures): about 60s of
+/// backoff, so they outlast a controller restart once the disk work cannot be redone.
+const REPORT_MAX_ATTEMPTS: u32 = 12;
 /// First retry backoff; doubles each attempt up to [`BACKOFF_CAP`].
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
 /// Ceiling on the per-retry backoff so a long run of transient failures does not
@@ -306,7 +309,7 @@ impl CallbackClient {
     /// `request` names it in log lines.
     fn post_json(&self, request: &'static str, url: &str, body: &[u8]) -> Result<(), ClientError> {
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, wait_and_log(request), |_| {
+        run_with_retries(REPORT_MAX_ATTEMPTS, wait_and_log(request), |_| {
             let started = Instant::now();
             let result = self
                 .agent
@@ -860,6 +863,19 @@ mod tests {
         assert_eq!(backoff(4), BACKOFF_CAP);
         assert_eq!(backoff(60), BACKOFF_CAP);
         assert_eq!(backoff(u32::MAX), BACKOFF_CAP);
+    }
+
+    #[test]
+    fn report_retries_outlast_a_controller_restart() {
+        let total: Duration = (0..REPORT_MAX_ATTEMPTS - 1).map(backoff).sum();
+        assert!(
+            total >= Duration::from_secs(60),
+            "report backoff totals {total:?}"
+        );
+        assert!(
+            total < Duration::from_secs(70),
+            "report backoff totals {total:?}"
+        );
     }
 
     #[test]
