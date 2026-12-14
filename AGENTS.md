@@ -45,3 +45,18 @@ beskar7 owns it. This repo implements one version of it and checks that with cop
 - A new kernel module goes into `modules.list`; firmware it needs must be covered by `firmware-licenses/WHENCE`
   with its licence text in `firmware-licenses/` (`tests/firmware_licenses.rs` checks this).
 - Describe in the README only behavior that exists today.
+
+## Coding style
+
+Applies to new code and to every line you touch or move. rustfmt and clippy own the layout; these cover the rest.
+
+- Name every literal that means something beyond its call site (cmdline key, endpoint path, sysfs path, partition
+  label, timeout, magic number) as a `const`, even when used once. Group them by module. Log and error text stay
+  inline.
+- A function that needs more than 3 arguments takes a params struct (`WriteImageParams`) and validates it first.
+- Comments are one short sentence, only where the code is not clear on its own, with no issue numbers.
+- Use the types a crate already exposes (`nix`, `rustls`, `ureq`) before writing a local one.
+- Build structured data (report JSON, config) from a `serde` struct, never with `format!` or string pushes.
+- Split a module at ~300-400 lines or when it has more than one job: one module per concern.
+- A field chain of 3+ levels gets an accessor named after the field.
+- Keep control flow flat: `?`, `let ... else`, early `return` or `continue`, one level of nesting at most.
