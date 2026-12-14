@@ -36,7 +36,7 @@ RUN cargo build --release --target x86_64-unknown-linux-musl \
 # against the live 3.24 repository at build time, so either can still move
 # without a change here. That is why the kernel version is recorded in the image
 # below and named in the release notes.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS assemble
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS assemble
 RUN apk add --no-cache linux-lts cpio kmod zstd \
         linux-firmware-bnx2 linux-firmware-bnx2x linux-firmware-cxgb4 \
         linux-firmware-intel linux-firmware-qed linux-firmware-rtl_nic \
