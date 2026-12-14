@@ -61,10 +61,15 @@ log = "0.4"
 # turned out to be false (see rust-version above); once the real floor was measured
 # at 1.86 — higher than ureq 3 asks for — nothing was left blocking the upgrade.
 #
-# `rustls` rather than the default `platform-verifier`: the inspector runs as PID 1
+# rustls rather than the default `platform-verifier`: the inspector runs as PID 1
 # in an initramfs with no system trust store, and must trust ONLY the CA delivered
 # on the kernel cmdline (contract §8). See tls_config() in src/client.rs.
-ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+#
+# `rustls-no-provider`, not `rustls`: since ureq 3.6 the `rustls` feature turns on
+# rustls's aws-lc-rs provider and makes it ureq's default, and it also brings in
+# webpki-roots, a root store we never use. Both TLS configs name the ring provider
+# instead (crypto_provider() in src/client.rs); deny.toml bans aws-lc-rs.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
 # rustls is a direct dependency so the client can build a ClientConfig whose root
 # store trusts ONLY the CA delivered on the cmdline (contract §8). Pinned to the
 # 0.23 line ureq uses, so cargo unifies to one rustls. default-features off with

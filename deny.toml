@@ -38,7 +38,6 @@ allow = [
     "ISC",
     "BSD-3-Clause",
     "Unicode-3.0",
-    "CDLA-Permissive-2.0",
     "Unlicense",
 ]
 confidence-threshold = 0.8
@@ -94,6 +93,15 @@ deny-multiple-versions = true
 [[bans.deny]]
 crate = "zeroize"
 deny-multiple-versions = true
+
+# The other rustls crypto provider. ring is the one this crate uses; aws-lc-rs
+# builds a C library into the static-musl binary, and a dependency feature can
+# switch it on without a code change (ureq 3.6's `rustls` feature does).
+[[bans.deny]]
+crate = "aws-lc-rs"
+
+[[bans.deny]]
+crate = "aws-lc-sys"
 
 [sources]
 # crates.io only. No git or alternate-registry dependency may enter the boot
