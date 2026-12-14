@@ -655,8 +655,27 @@ fn tls_config(ca_b64: &str) -> Result<ureq::tls::TlsConfig, ClientError> {
 
     Ok(ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(crypto_provider())
         .root_certs(ureq::tls::RootCerts::Specific(Arc::new(owned)))
         .build())
+}
+
+/// The rustls crypto provider for every TLS connection the inspector makes: ring.
+///
+/// ureq picks aws-lc-rs when a config names no provider (since 3.6), and with the
+/// `rustls-no-provider` feature this crate uses it panics instead. So both TLS
+/// configs, this module's and the image fetch's, name ring here, which keeps the
+/// static-musl build free of a C crypto library. deny.toml bans aws-lc-rs.
+///
+/// rustls deprecated this constructor in 0.23.48 because ring has no post-quantum
+/// key exchange. The provider itself is unchanged and still supported; moving to
+/// aws-lc-rs for post-quantum key exchange would be a decision of its own.
+#[expect(
+    deprecated,
+    reason = "ring has no post-quantum key exchange, see above"
+)]
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 /// `{api}/api/v1/inspection/{ns}/{host}`, tolerating a trailing slash on `api`.
@@ -1070,6 +1089,24 @@ mod tests {
         assert!(
             crate::image::no_verify_tls_config().disable_verification(),
             "the image fetch is the one path that skips verification"
+        );
+    }
+
+    /// Both TLS configs must name their crypto provider: built with ureq's
+    /// `rustls-no-provider`, a config without one panics on its first connection,
+    /// which on a host means PID 1 dying at boot.
+    #[test]
+    fn both_tls_configs_name_the_crypto_provider() {
+        let callback = tls_config(&b64(TEST_CA_PEM.as_bytes())).expect("valid CA");
+        assert!(
+            callback.unversioned_rustls_crypto_provider().is_some(),
+            "the controller callback must name its crypto provider"
+        );
+        assert!(
+            crate::image::no_verify_tls_config()
+                .unversioned_rustls_crypto_provider()
+                .is_some(),
+            "the image fetch must name its crypto provider"
         );
     }
 

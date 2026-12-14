@@ -405,6 +405,7 @@ pub fn stream_verify<R: Read, W: Write>(
 pub(crate) fn no_verify_tls_config() -> ureq::tls::TlsConfig {
     ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(crate::client::crypto_provider())
         .disable_verification(true)
         .build()
 }
