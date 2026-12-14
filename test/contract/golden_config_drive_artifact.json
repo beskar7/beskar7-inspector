@@ -1,0 +1,39 @@
+{
+  "namespace": "contract-test",
+  "host": "host-01",
+  "machine": "machine-01",
+  "partition": {
+    "placement": "end",
+    "sizeMiB": 8,
+    "maxSizeMiB": 16,
+    "alignmentMiB": 1,
+    "filesystem": "vfat",
+    "label": "CIDATA",
+    "gptType": "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+    "gptName": "CIDATA",
+    "mbrType": "0x0e",
+    "mountOptions": ["nodev", "nosuid", "noexec"]
+  },
+  "files": {
+    "userData": {
+      "path": "/user-data",
+      "source": "/api/v1/bootstrap",
+      "verbatim": true
+    },
+    "metaData": {
+      "path": "/meta-data",
+      "content": {
+        "instance-id": "b7://contract-test/host-01",
+        "provider-id": "b7://contract-test/host-01",
+        "local-hostname": "machine-01"
+      }
+    },
+    "networkConfig": {
+      "path": "/network-config",
+      "source": "/api/v1/network-data",
+      "verbatim": true,
+      "writtenOn": 200,
+      "omittedOn": 404
+    }
+  }
+}

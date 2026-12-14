@@ -94,6 +94,11 @@ base64 = "0.23"
 # zeroes these buffers). A plain loop can be optimized away; `zeroize` guarantees
 # the writes happen. Pure-Rust, no C toolchain.
 zeroize = "1"
+# Format the `CIDATA` config drive of the `Generic` layout as vfat (contract v5
+# §9.5): the initramfs has no mkfs. Only the formatter is used; the files are
+# written through the kernel's vfat mount like the ESP's. default-features off
+# drops `chrono` (timestamps come from the mount). Pure Rust, MIT.
+fatfs = { version = "0.3.6", default-features = false, features = ["std", "alloc"] }
 
 [profile.release]
 # The shipped artifact is an initramfs binary: optimize for size and strip.

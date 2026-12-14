@@ -59,6 +59,22 @@ use crate::secret::Secret;
 /// How many times each request is attempted before giving up (1 initial try plus
 /// retries on transient failures).
 const MAX_ATTEMPTS: u32 = 5;
+/// Attempts for the terminal reports (provisioned, cleaned and their failures): about 60s of
+/// backoff, so they outlast a controller restart once the disk work cannot be redone.
+const REPORT_MAX_ATTEMPTS: u32 = 12;
+/// Wall-clock budget for the terminal reports, so attempts that time out stay inside the
+/// token's 5-minute grace (§9.1 step 6).
+const REPORT_BUDGET: Duration = Duration::from_secs(150);
+/// Retries for inspection and the fetches: attempts only, no time budget.
+const REQUEST_RETRIES: RetryPolicy = RetryPolicy {
+    max_attempts: MAX_ATTEMPTS,
+    budget: None,
+};
+/// Retries for the terminal reports.
+const REPORT_RETRIES: RetryPolicy = RetryPolicy {
+    max_attempts: REPORT_MAX_ATTEMPTS,
+    budget: Some(REPORT_BUDGET),
+};
 /// First retry backoff; doubles each attempt up to [`BACKOFF_CAP`].
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
 /// Ceiling on the per-retry backoff so a long run of transient failures does not
@@ -198,7 +214,7 @@ impl CallbackClient {
     pub fn submit_report(&self, report: &InspectionReport) -> Result<(), ClientError> {
         let body = serde_json::to_vec(report).map_err(|_| ClientError::Serialize)?;
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, wait_and_log(REQ_INSPECTION), |_| {
+        run_with_retries(REQUEST_RETRIES, wait_and_log(REQ_INSPECTION), |_| {
             let started = Instant::now();
             let result = self
                 .agent
@@ -218,7 +234,7 @@ impl CallbackClient {
     /// bytes may contain cluster join secrets and MUST NOT be logged (§9).
     pub fn fetch_bootstrap(&self) -> Result<Vec<u8>, ClientError> {
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, wait_and_log(REQ_BOOTSTRAP), |_| {
+        run_with_retries(REQUEST_RETRIES, wait_and_log(REQ_BOOTSTRAP), |_| {
             let started = Instant::now();
             let result = self
                 .agent
@@ -250,7 +266,7 @@ impl CallbackClient {
     /// callbacks. The bytes are never logged.
     pub fn fetch_network_data(&self) -> Result<Option<Vec<u8>>, ClientError> {
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, wait_and_log(REQ_NETWORK_DATA), |_| {
+        run_with_retries(REQUEST_RETRIES, wait_and_log(REQ_NETWORK_DATA), |_| {
             let started = Instant::now();
             let result = self
                 .agent
@@ -306,7 +322,7 @@ impl CallbackClient {
     /// `request` names it in log lines.
     fn post_json(&self, request: &'static str, url: &str, body: &[u8]) -> Result<(), ClientError> {
         let auth = self.bearer();
-        run_with_retries(MAX_ATTEMPTS, wait_and_log(request), |_| {
+        run_with_retries(REPORT_RETRIES, wait_and_log(request), |_| {
             let started = Instant::now();
             let result = self
                 .agent
@@ -535,35 +551,62 @@ enum Attempt<T> {
     Fatal(ClientError),
 }
 
-/// Run `attempt` up to `max_attempts` times, calling the injected `wait` (which
-/// logs and sleeps [`backoff`] in production) between retries. Pure orchestration
-/// over the [`Attempt`] verdicts, with no network knowledge, so the retry logic is
-/// unit-tested with scripted outcomes and a no-op wait.
-fn run_with_retries<T>(
+/// How many attempts [`run_with_retries`] makes and how long it may take in all.
+#[derive(Debug, Clone, Copy)]
+struct RetryPolicy {
     max_attempts: u32,
+    /// Retry only while the backoff plus a full [`CALL_TIMEOUT`] attempt still fits.
+    budget: Option<Duration>,
+}
+
+impl RetryPolicy {
+    /// Whether a retry after `backoff`, at `elapsed` into the run, still fits the budget.
+    fn fits(&self, elapsed: Duration, backoff: Duration) -> bool {
+        self.budget
+            .is_none_or(|budget| elapsed + backoff + CALL_TIMEOUT <= budget)
+    }
+}
+
+/// [`run_with_retries_clocked`] on the wall clock, from now.
+fn run_with_retries<T>(
+    policy: RetryPolicy,
+    wait: impl FnMut(&RetryWait<'_>),
+    attempt: impl FnMut(u32) -> Attempt<T>,
+) -> Result<T, ClientError> {
+    let started = Instant::now();
+    run_with_retries_clocked(policy, || started.elapsed(), wait, attempt)
+}
+
+/// Run `attempt` up to `policy.max_attempts` times and within `policy.budget` as
+/// measured by `elapsed`, calling the injected `wait` (which logs and sleeps
+/// [`backoff`] in production) between retries. Pure orchestration over the
+/// [`Attempt`] verdicts, with no network knowledge, so the retry logic is
+/// unit-tested with scripted outcomes, a fake clock and a no-op wait.
+fn run_with_retries_clocked<T>(
+    policy: RetryPolicy,
+    elapsed: impl Fn() -> Duration,
     mut wait: impl FnMut(&RetryWait<'_>),
     mut attempt: impl FnMut(u32) -> Attempt<T>,
 ) -> Result<T, ClientError> {
-    let mut last: Option<ClientError> = None;
+    let max_attempts = policy.max_attempts;
     for n in 0..max_attempts {
         let err = match attempt(n) {
             Attempt::Done(value) => return Ok(value),
             Attempt::Fatal(err) => return Err(err),
             Attempt::Retry(err) => err,
         };
-        if n + 1 < max_attempts {
-            wait(&RetryWait {
-                attempt: n,
-                max_attempts,
-                error: &err,
-                backoff: backoff(n),
-            });
+        let pause = backoff(n);
+        if n + 1 >= max_attempts || !policy.fits(elapsed(), pause) {
+            return Err(ClientError::RetriesExhausted(Box::new(err)));
         }
-        last = Some(err);
+        wait(&RetryWait {
+            attempt: n,
+            max_attempts,
+            error: &err,
+            backoff: pause,
+        });
     }
-    Err(ClientError::RetriesExhausted(Box::new(
-        last.unwrap_or(ClientError::Body),
-    )))
+    Err(ClientError::RetriesExhausted(Box::new(ClientError::Body)))
 }
 
 /// Build a TLS config whose root store trusts *only* the CA in `ca_b64` (a
@@ -862,12 +905,61 @@ mod tests {
         assert_eq!(backoff(u32::MAX), BACKOFF_CAP);
     }
 
+    /// A policy with `n` attempts and no time budget.
+    fn attempts(n: u32) -> RetryPolicy {
+        RetryPolicy {
+            max_attempts: n,
+            budget: None,
+        }
+    }
+
+    /// Run the report policy against a fake clock where each attempt takes `per_attempt`,
+    /// and return how many attempts ran and the total time spent.
+    fn simulate_reports(per_attempt: Duration) -> (u32, Duration) {
+        let clock = Cell::new(Duration::ZERO);
+        let calls = Cell::new(0u32);
+        let _: Result<(), _> = run_with_retries_clocked(
+            REPORT_RETRIES,
+            || clock.get(),
+            |w| clock.set(clock.get() + w.backoff),
+            |_n| {
+                calls.set(calls.get() + 1);
+                clock.set(clock.get() + per_attempt);
+                Attempt::Retry(ClientError::Transport("connection failed".into()))
+            },
+        );
+        (calls.get(), clock.get())
+    }
+
+    #[test]
+    fn report_retries_outlast_a_controller_restart() {
+        let (calls, total) = simulate_reports(Duration::from_millis(10));
+        assert_eq!(
+            calls, REPORT_MAX_ATTEMPTS,
+            "refused attempts use every retry"
+        );
+        assert!(
+            total >= Duration::from_secs(60),
+            "reports retried for {total:?}"
+        );
+    }
+
+    #[test]
+    fn report_retries_stay_inside_the_budget_when_every_attempt_times_out() {
+        let (calls, total) = simulate_reports(CALL_TIMEOUT);
+        assert!(
+            calls < REPORT_MAX_ATTEMPTS,
+            "the budget cut the retries short"
+        );
+        assert!(total <= REPORT_BUDGET, "reports retried for {total:?}");
+    }
+
     #[test]
     fn retries_succeed_after_transient_failures() {
         let sleeps = Cell::new(0u32);
         let calls = Cell::new(0u32);
         let out = run_with_retries(
-            5,
+            attempts(5),
             |_| sleeps.set(sleeps.get() + 1),
             |_n| {
                 let c = calls.get();
@@ -889,7 +981,7 @@ mod tests {
         let calls = Cell::new(0u32);
         let sleeps = Cell::new(0u32);
         let out: Result<(), _> = run_with_retries(
-            5,
+            attempts(5),
             |_| sleeps.set(sleeps.get() + 1),
             |_n| {
                 calls.set(calls.get() + 1);
@@ -906,7 +998,7 @@ mod tests {
         let calls = Cell::new(0u32);
         let sleeps = Cell::new(0u32);
         let out: Result<(), _> = run_with_retries(
-            3,
+            attempts(3),
             |_| sleeps.set(sleeps.get() + 1),
             |_n| {
                 calls.set(calls.get() + 1);
@@ -927,7 +1019,7 @@ mod tests {
     fn wait_gets_each_failed_attempt_with_its_backoff() {
         let mut seen = Vec::new();
         let _: Result<(), _> = run_with_retries(
-            3,
+            attempts(3),
             |w| seen.push((w.attempt, w.max_attempts, w.backoff, w.error.to_string())),
             |_n| Attempt::Retry(ClientError::Http(503)),
         );
