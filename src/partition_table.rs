@@ -106,6 +106,15 @@ mod tests {
     }
 
     #[test]
+    fn a_superfloppy_has_no_table() {
+        let mut disk = crate::mbr::tests::disk_with_mbr(4 * MIB, &[]);
+        assert!(matches!(
+            PartitionTable::read(&mut Cursor::new(&mut disk), 512, 4 * MIB),
+            Err(TableError::NoTable)
+        ));
+    }
+
+    #[test]
     fn a_protective_mbr_without_a_gpt_is_refused() {
         let mut disk = disk_with_mbr(4 * MIB, &[(0xEE, 1, 8191)]);
         assert!(matches!(

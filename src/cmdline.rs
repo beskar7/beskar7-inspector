@@ -159,8 +159,11 @@ pub enum CmdlineError {
     /// or given twice with different values (§5, fail closed).
     #[error("beskar7.layout is not a known layout")]
     InvalidLayout,
-    /// `beskar7.layout=generic` without a valid `beskar7.hostname` (§5, fail closed).
-    #[error("beskar7.hostname is missing or not a single DNS label")]
+    /// `beskar7.layout=generic` without a valid `beskar7.hostname`, or with two
+    /// different ones (§5, fail closed).
+    #[error(
+        "beskar7.hostname is missing, given twice with different values, or not a single DNS label"
+    )]
     InvalidHostname,
     /// `/proc/cmdline` could not be read.
     #[error("reading /proc/cmdline")]
@@ -178,7 +181,8 @@ impl BootParams {
     ///
     /// Non-`beskar7.*` parameters are ignored. On a duplicate `beskar7.*` key the
     /// last occurrence wins, matching kernel cmdline convention, except for
-    /// `beskar7.mode`: two different values are refused (§5, fail closed).
+    /// `beskar7.mode`, `beskar7.layout` on a provisioning boot, and `beskar7.hostname`
+    /// when the layout is `generic`: two different values are refused (§5, fail closed).
     pub fn parse(cmdline: &str) -> Result<Self, CmdlineError> {
         let mut api = None;
         let mut namespace = None;
@@ -194,8 +198,8 @@ impl BootParams {
         let mut timeout = None;
         let mut debug = false;
         let mut mode = None;
-        let mut layout = None;
-        let mut hostname = None;
+        let mut layout = SingleValue::default();
+        let mut hostname = SingleValue::default();
 
         for param in cmdline.split_ascii_whitespace() {
             // Split on the FIRST '=' so that base64 '=' padding in beskar7.ca is
@@ -206,7 +210,7 @@ impl BootParams {
                     set_mode(&mut mode, "")?;
                 }
                 if param == LAYOUT_KEY {
-                    set_layout(&mut layout, "")?;
+                    layout.set("");
                 }
                 continue;
             };
@@ -231,8 +235,8 @@ impl BootParams {
                 }
                 "beskar7.debug" => debug = value.eq_ignore_ascii_case("true"),
                 MODE_KEY => set_mode(&mut mode, value)?,
-                LAYOUT_KEY => set_layout(&mut layout, value)?,
-                HOSTNAME_KEY => hostname = non_empty(value),
+                LAYOUT_KEY => layout.set(value),
+                HOSTNAME_KEY => hostname.set(value),
                 _ => {}
             }
         }
@@ -251,9 +255,12 @@ impl BootParams {
             provider_id = Some(String::new());
             disk = None;
             ip = None;
-            layout = None;
+            layout = SingleValue::default();
         }
-        let layout = parse_layout(layout, hostname)?;
+        if layout.conflict {
+            return Err(CmdlineError::InvalidLayout);
+        }
+        let layout = parse_layout(layout.value, hostname)?;
         let ip = ip
             .map(|v| StaticIp::parse(&v).ok_or(CmdlineError::InvalidStaticIp))
             .transpose()?;
@@ -298,13 +305,21 @@ impl BootParams {
     }
 }
 
-/// Record a `beskar7.layout` value, refusing one that differs from an earlier one.
-fn set_layout<'a>(layout: &mut Option<&'a str>, value: &'a str) -> Result<(), CmdlineError> {
-    match *layout {
-        Some(earlier) if earlier != value => Err(CmdlineError::InvalidLayout),
-        _ => {
-            *layout = Some(value);
-            Ok(())
+/// The values seen for a cmdline key that must not take two different ones. A
+/// conflict is refused only where the key is used, since a boot ignores the
+/// parameters it does not need (§5).
+#[derive(Debug, Default)]
+struct SingleValue<'a> {
+    value: Option<&'a str>,
+    conflict: bool,
+}
+
+impl<'a> SingleValue<'a> {
+    /// Record `value`, noting a conflict when it differs from an earlier one.
+    fn set(&mut self, value: &'a str) {
+        match self.value {
+            Some(earlier) if earlier != value => self.conflict = true,
+            _ => self.value = Some(value),
         }
     }
 }
@@ -312,12 +327,14 @@ fn set_layout<'a>(layout: &mut Option<&'a str>, value: &'a str) -> Result<(), Cm
 /// The [`ImageLayout`] for a `beskar7.layout` value and the `beskar7.hostname` it needs.
 fn parse_layout(
     layout: Option<&str>,
-    hostname: Option<String>,
+    hostname: SingleValue<'_>,
 ) -> Result<ImageLayout, CmdlineError> {
     match layout {
         None | Some(LAYOUT_KAIROS) => Ok(ImageLayout::Kairos),
-        Some(LAYOUT_GENERIC) => match hostname {
-            Some(h) if valid_hostname(&h) => Ok(ImageLayout::Generic { hostname: h }),
+        Some(LAYOUT_GENERIC) => match hostname.value {
+            Some(h) if !hostname.conflict && valid_hostname(h) => Ok(ImageLayout::Generic {
+                hostname: h.to_string(),
+            }),
             _ => Err(CmdlineError::InvalidHostname),
         },
         Some(_) => Err(CmdlineError::InvalidLayout),
@@ -825,9 +842,61 @@ mod tests {
     }
 
     #[test]
+    fn two_different_hostnames_fail_a_generic_boot_only() {
+        let twice = "beskar7.hostname=machine-01 beskar7.hostname=machine-02";
+        let err = BootParams::parse(&format!("{} beskar7.layout=generic {twice}", minimal()))
+            .unwrap_err();
+        assert!(matches!(err, CmdlineError::InvalidHostname), "{err:?}");
+
+        let kairos = BootParams::parse(&format!("{} {twice}", minimal())).unwrap();
+        assert_eq!(kairos.layout, ImageLayout::Kairos);
+        let clean = BootParams::parse(&format!("{CLEAN} beskar7.layout=generic {twice}")).unwrap();
+        assert_eq!(clean.layout, ImageLayout::Kairos);
+    }
+
+    #[test]
+    fn the_same_hostname_twice_is_accepted() {
+        let p = BootParams::parse(&format!(
+            "{} beskar7.layout=generic beskar7.hostname=machine-01 beskar7.hostname=machine-01",
+            minimal()
+        ))
+        .unwrap();
+        assert_eq!(
+            p.layout,
+            ImageLayout::Generic {
+                hostname: "machine-01".into()
+            }
+        );
+    }
+
+    #[test]
     fn a_hostname_without_the_generic_layout_is_ignored() {
         let p = BootParams::parse(&format!("{} beskar7.hostname=machine-01", minimal())).unwrap();
         assert_eq!(p.layout, ImageLayout::Kairos);
+    }
+
+    #[test]
+    fn clean_and_inspect_boots_ignore_a_conflicting_layout() {
+        for boot in [
+            CLEAN.to_string(),
+            format!("{} beskar7.mode=inspect", minimal()),
+        ] {
+            let p = BootParams::parse(&format!(
+                "{boot} beskar7.layout=generic beskar7.layout=kairos beskar7.hostname=m"
+            ))
+            .unwrap_or_else(|e| panic!("{boot}: {e:?}"));
+            assert_eq!(p.layout, ImageLayout::Kairos);
+        }
+    }
+
+    #[test]
+    fn a_conflicting_layout_before_the_mode_still_fails_a_provisioning_boot() {
+        let err = BootParams::parse(&format!(
+            "beskar7.layout=generic beskar7.layout=kairos {}",
+            minimal()
+        ))
+        .unwrap_err();
+        assert!(matches!(err, CmdlineError::InvalidLayout), "{err:?}");
     }
 
     #[test]

@@ -199,6 +199,19 @@ struct PrivateMount {
     read_only: bool,
 }
 
+/// The options every private mount carries, by the names the contract uses (§9.1 5.3, §9.5 step 3).
+pub const MOUNT_OPTIONS: [&str; 3] = ["nodev", "nosuid", "noexec"];
+
+/// The mount flag for a [`MOUNT_OPTIONS`] name.
+fn mount_option_flag(option: &str) -> MsFlags {
+    match option {
+        "nodev" => MsFlags::MS_NODEV,
+        "nosuid" => MsFlags::MS_NOSUID,
+        "noexec" => MsFlags::MS_NOEXEC,
+        _ => MsFlags::empty(),
+    }
+}
+
 /// `COS_OEM` is ext2/3/4, which the ext4 driver mounts.
 const OEM_MOUNT: PrivateMount = PrivateMount {
     part: Part::Oem,
@@ -703,24 +716,39 @@ fn format_node(node: &Path, dev: &str, drive: &ConfigDrive) -> Result<(), Deploy
             source,
         })?;
     verify_node_identity(&file, dev, &drive.dev_number)?;
-    format_vfat(&mut file, drive.block_size, drive.size_bytes())
-        .map_err(DeployError::ConfigDriveFormat)?;
+    let format = VfatFormat {
+        block_size: drive.block_size,
+        size_bytes: drive.size_bytes(),
+        volume_id: drive.volume_id,
+    };
+    format_vfat(&mut file, &format).map_err(DeployError::ConfigDriveFormat)?;
     file.sync_all().map_err(DeployError::ConfigDriveFormat)
 }
 
-/// Write a vfat filesystem labelled `CIDATA` over `size_bytes` of `dev`, with
-/// `block_size`-byte sectors. Generic over the device so it is tested in memory.
+/// The geometry and serial of the vfat filesystem [`format_vfat`] writes.
+#[derive(Clone, Copy, Debug)]
+struct VfatFormat {
+    /// The sector size, the disk's logical block size.
+    block_size: u64,
+    /// The filesystem size.
+    size_bytes: u64,
+    /// The FAT volume serial, unique per drive.
+    volume_id: u32,
+}
+
+/// Write a vfat filesystem labelled `CIDATA` over `format.size_bytes` of `dev`.
+/// Generic over the device so it is tested in memory.
 fn format_vfat<D: std::io::Read + std::io::Write + std::io::Seek>(
     dev: &mut D,
-    block_size: u64,
-    size_bytes: u64,
+    format: &VfatFormat,
 ) -> std::io::Result<()> {
     let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
-    let sector = u16::try_from(block_size).map_err(|_| invalid())?;
-    let sectors = u32::try_from(size_bytes / block_size).map_err(|_| invalid())?;
+    let sector = u16::try_from(format.block_size).map_err(|_| invalid())?;
+    let sectors = u32::try_from(format.size_bytes / format.block_size).map_err(|_| invalid())?;
     let options = fatfs::FormatVolumeOptions::new()
         .bytes_per_sector(sector)
         .total_sectors(sectors)
+        .volume_id(format.volume_id)
         .volume_label(fat_label(CONFIG_DRIVE_LABEL));
     fatfs::format_volume(dev, options)
 }
@@ -738,7 +766,7 @@ fn fat_label(label: &str) -> [u8; 11] {
 /// unmount (contract v5 §9.5 steps 3–5). The drive is **always unmounted before
 /// returning**, with the partial files removed first on failure (§9.5 step 6). vfat
 /// has no modes, so the files carry the mount's; the drive is only readable by
-/// whoever can mount it (`SECURITY.md`).
+/// whoever can mount it (beskar7's `SECURITY.md`, contract v5 §9.5 step 4).
 pub fn inject_config_drive(
     drive: &ConfigDrive,
     artifacts: &ConfigDriveArtifacts<'_>,
@@ -853,7 +881,11 @@ fn mount_write_unmount(
     // nodev,nosuid,noexec: COS_OEM gets config, the ESP the marker and the
     // startup.nsh script — never device nodes, setuid binaries, or executables
     // (§9.1 5.3).
-    let mut flags = MsFlags::MS_NODEV | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC;
+    let mut flags = MOUNT_OPTIONS
+        .iter()
+        .fold(MsFlags::empty(), |flags, option| {
+            flags | mount_option_flag(option)
+        });
     if spec.read_only {
         flags |= MsFlags::MS_RDONLY;
     }
@@ -886,22 +918,24 @@ fn mount_write_unmount(
     };
     let _ = fs::remove_dir(mnt); // best-effort tidy of the (now-empty) mountpoint
 
-    unmount_failure_first(written, unmount)
+    mount_outcome(spec.part, written, unmount)
 }
 
-/// Combine the write and unmount outcomes. A failed unmount wins, because it
-/// changes the cleanup: a config drive that may still be mounted keeps its table
-/// entry (contract v5 §9.5 step 6). The write error it hides is logged.
-fn unmount_failure_first(
+/// Combine the write and unmount outcomes of a mount of `part`. On the config
+/// drive a failed unmount wins, because it changes the cleanup: a drive that may
+/// still be mounted keeps its table entry (contract v5 §9.5 step 6), and the write
+/// error it hides is logged. The ESP and `COS_OEM` keep reporting the write error first.
+fn mount_outcome(
+    part: Part,
     written: Result<(), DeployError>,
     unmount: Result<(), DeployError>,
 ) -> Result<(), DeployError> {
-    match (written, unmount) {
-        (Err(write), Err(unmount)) => {
+    match (part, written, unmount) {
+        (Part::ConfigDrive, Err(write), Err(unmount)) => {
             log::warn!(target: TARGET_DEPLOY, "the unmount failed after an earlier error: {write}");
             Err(unmount)
         }
-        (written, unmount) => written.and(unmount),
+        (_, written, unmount) => written.and(unmount),
     }
 }
 
@@ -1316,11 +1350,33 @@ mod tests {
         for bs in [512u64, 4096] {
             let size = 8u64 << 20;
             let mut disk = std::io::Cursor::new(vec![0u8; size as usize]);
-            format_vfat(&mut disk, bs, size).unwrap();
+            let format = VfatFormat {
+                block_size: bs,
+                size_bytes: size,
+                volume_id: 0x1122_3344,
+            };
+            format_vfat(&mut disk, &format).unwrap();
             let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new()).unwrap();
             assert_eq!(fs.volume_label(), CONFIG_DRIVE_LABEL);
+            assert_eq!(
+                fs.volume_id(),
+                format.volume_id,
+                "the serial is unique per drive"
+            );
             assert_eq!(fs.stats().unwrap().cluster_size() as u64 % bs, 0);
         }
+    }
+
+    #[test]
+    fn every_mount_option_maps_to_its_flag() {
+        let flags = MOUNT_OPTIONS
+            .iter()
+            .map(|o| mount_option_flag(o))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            flags,
+            [MsFlags::MS_NODEV, MsFlags::MS_NOSUID, MsFlags::MS_NOEXEC]
+        );
     }
 
     #[test]
@@ -1329,32 +1385,48 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_unmount_wins_over_a_failed_write() {
+    fn a_failed_unmount_wins_over_a_failed_write_on_the_config_drive_only() {
         let write = || {
             Err(DeployError::ConfigDriveWrite(
                 std::io::ErrorKind::Other.into(),
             ))
         };
-        let unmount = || {
+        let unmount = |part| {
             Err(DeployError::Unmount {
-                part: Part::ConfigDrive,
+                part,
                 path: CONFIG_DRIVE_MOUNT.mountpoint.into(),
                 source: nix::errno::Errno::EBUSY,
             })
         };
+        let cidata = Part::ConfigDrive;
         assert!(matches!(
-            unmount_failure_first(write(), unmount()),
+            mount_outcome(cidata, write(), unmount(cidata)),
             Err(DeployError::Unmount { .. })
         ));
         assert!(matches!(
-            unmount_failure_first(Ok(()), unmount()),
+            mount_outcome(cidata, Ok(()), unmount(cidata)),
             Err(DeployError::Unmount { .. })
         ));
         assert!(matches!(
-            unmount_failure_first(write(), Ok(())),
+            mount_outcome(cidata, write(), Ok(())),
             Err(DeployError::ConfigDriveWrite(_))
         ));
-        assert!(unmount_failure_first(Ok(()), Ok(())).is_ok());
+        assert!(mount_outcome(cidata, Ok(()), Ok(())).is_ok());
+
+        // Kairos keeps the order main had: the write error is the more informative one.
+        for part in [Part::Esp, Part::Oem] {
+            assert!(
+                matches!(
+                    mount_outcome(part, write(), unmount(part)),
+                    Err(DeployError::ConfigDriveWrite(_))
+                ),
+                "{part:?}"
+            );
+            assert!(matches!(
+                mount_outcome(part, Ok(()), unmount(part)),
+                Err(DeployError::Unmount { .. })
+            ));
+        }
     }
 
     #[test]

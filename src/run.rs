@@ -72,10 +72,11 @@ use zeroize::Zeroizing;
 use crate::clean::{self, CleanError};
 use crate::client::{CallbackClient, ClientError};
 use crate::cmdline::{BootMode, BootParams, CmdlineError, ImageLayout};
-use crate::config_drive::{self, ConfigDriveError, DiscardEntry};
+use crate::config_drive::ConfigDriveError;
 use crate::deploy::{self, DeployError, OemArtifacts, Part};
 use crate::efiboot::{self, BootEntry, EfiBootError};
 use crate::esp::{self, EspError, EspPartition};
+use crate::generic_deploy::{self, DriveStep, RealSteps};
 use crate::gpt::GptError;
 use crate::image::DEFAULT_MAX_IMAGE_BYTES;
 use crate::logger::{
@@ -144,6 +145,15 @@ pub enum RunError {
     /// Placing or finding the `Generic` layout's config drive failed (v5 §9.5).
     #[error(transparent)]
     ConfigDrive(#[from] ConfigDriveError),
+    /// A `Generic` step failed after the config drive was added; its reason names the drive (v5 §9.5 step 6).
+    #[error("config drive step {step:?}")]
+    ConfigDriveStep {
+        /// The step that failed.
+        step: DriveStep,
+        /// What went wrong in it.
+        #[source]
+        source: Box<RunError>,
+    },
     /// A deploy step (write/re-read/mount/inject/reboot) failed.
     #[error(transparent)]
     Deploy(#[from] DeployError),
@@ -597,7 +607,7 @@ fn report_provision_failure(
 /// `COS_OEM`, inject the per-host config — each gated by the one before (§9.1
 /// step 5). With `beskar7.layout=generic` the config drive replaces `COS_OEM`
 /// (v5 §9.5): it is added right after the write and discarded if a later step
-/// fails ([`discard_entry_for`]). The ESP step runs first so that its failure leaves no join secret on
+/// fails ([`generic_deploy::deploy_generic`]). The ESP step runs first so that its failure leaves no join secret on
 /// the disk. Returns the first failing step's [`RunError`]; the caller reports it
 /// through [`report_provision_failure`].
 fn run_deploy_steps(
@@ -623,66 +633,16 @@ fn run_deploy_steps(
 
     // Generic (v5 §9.5): the config drive takes COS_OEM's place. It is added before
     // the re-read so the kernel sees it, and discarded on any later failure.
-    log::info!(target: TARGET_DEPLOY, "adding the config drive to {}", target.dev_path());
-    let (block_size, placed) = config_drive::add_partition(target)?;
-    let Err(failure) = deploy_config_drive(target, block_size, placed, hostname, artifacts) else {
-        return Ok(());
-    };
-    let entry = discard_entry_for(&failure);
-    if let Err(e) = config_drive::discard(target, block_size, placed, entry) {
-        log::warn!(target: TARGET_DEPLOY, "could not discard the config drive: {e}");
-    }
-    Err(failure)
-}
-
-/// Whether the failure cleanup removes the config drive's table entry (§9.5 step
-/// 6): a failed unmount keeps it, so the release wipe can still find the partition.
-fn discard_entry_for(failure: &RunError) -> DiscardEntry {
-    match failure {
-        RunError::Deploy(DeployError::Unmount {
-            part: Part::ConfigDrive,
-            ..
-        }) => DiscardEntry::Keep,
-        _ => DiscardEntry::Remove,
-    }
-}
-
-/// The `Generic` steps after the config drive was added: re-read, the ESP step,
-/// then format the drive and write its files (v5 §9.5 steps 3–5).
-fn deploy_config_drive(
-    target: &crate::target_disk::TargetDisk,
-    block_size: u64,
-    placed: crate::gpt::Placed,
-    hostname: &str,
-    artifacts: &OemArtifacts<'_>,
-) -> Result<(), RunError> {
-    log::info!(target: TARGET_DEPLOY, "re-reading the partition table of {}", target.dev_path());
-    deploy::reread_partition_table(target)?;
-    esp_step(target)?;
-    let drive = config_drive::find_partition(target, block_size, placed)?;
-    log::info!(target: TARGET_DEPLOY, "writing the host config to the config drive {}", drive.dev_path());
-    deploy::format_config_drive(&drive)?;
-    let meta_data = config_drive::meta_data(artifacts.provider_id, hostname);
-    deploy::inject_config_drive(
-        &drive,
-        &deploy::ConfigDriveArtifacts {
-            user_data: artifacts.user_data,
-            meta_data: &meta_data,
-            network_config: artifacts.network_data,
-        },
-    )?;
-    log::info!(
-        target: TARGET_DEPLOY,
-        "config drive written to {} ({} bytes)",
-        drive.dev_path(),
-        drive.size_bytes()
-    );
-    Ok(())
+    generic_deploy::deploy_generic(&RealSteps {
+        target,
+        hostname,
+        artifacts,
+    })
 }
 
 /// The ESP boot entry step shared by both layouts: it runs before any join secret
 /// is written, so its failure leaves none on the disk.
-fn esp_step(target: &crate::target_disk::TargetDisk) -> Result<(), RunError> {
+pub(crate) fn esp_step(target: &crate::target_disk::TargetDisk) -> Result<(), RunError> {
     esp_boot_entry_step(
         std::path::Path::new(crate::probe::system::EFI_SYSFS_PATH).exists(),
         || esp::find_esp_partition(target),
@@ -832,6 +792,7 @@ fn provision_failure_reason(e: &RunError) -> &'static str {
         RunError::ConfigDrive(ConfigDriveError::Device(d)) => deploy_error_reason(d),
         RunError::ConfigDrive(ConfigDriveError::Table { source, .. }) => table_error_reason(source),
         RunError::ConfigDrive(_) => "config drive failed",
+        RunError::ConfigDriveStep { step, source } => generic_deploy::step_reason(*step, source),
         RunError::NetworkData(ClientError::NetworkDataRefused) => "network data refused",
         RunError::NetworkData(_) => "network data fetch failed",
         // Only Disk/Deploy/Esp/Oem errors are reported, but keep the match total so a
@@ -1227,33 +1188,6 @@ mod tests {
             ))),
             "config drive failed"
         );
-    }
-
-    #[test]
-    fn only_a_failed_config_drive_unmount_keeps_the_entry() {
-        let unmount = |part| {
-            RunError::Deploy(DeployError::Unmount {
-                part,
-                path: "/run/beskar7-cidata".into(),
-                source: nix::errno::Errno::EBUSY,
-            })
-        };
-        assert_eq!(
-            discard_entry_for(&unmount(Part::ConfigDrive)),
-            DiscardEntry::Keep
-        );
-        assert_eq!(discard_entry_for(&unmount(Part::Esp)), DiscardEntry::Remove);
-        for failure in [
-            RunError::Deploy(DeployError::ConfigDriveWrite(
-                std::io::ErrorKind::Other.into(),
-            )),
-            RunError::Deploy(DeployError::ConfigDriveFormat(
-                std::io::ErrorKind::Other.into(),
-            )),
-            RunError::ConfigDrive(ConfigDriveError::NotFound { disk: "sda".into() }),
-        ] {
-            assert_eq!(discard_entry_for(&failure), DiscardEntry::Remove);
-        }
     }
 
     #[test]

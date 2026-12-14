@@ -15,6 +15,7 @@ pub mod config_drive;
 pub mod deploy;
 pub mod efiboot;
 pub mod esp;
+pub mod generic_deploy;
 pub mod gpt;
 pub mod image;
 pub mod logger;

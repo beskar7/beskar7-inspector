@@ -8,7 +8,7 @@
 //!
 //! This module places and removes the partition ([`add_partition`],
 //! [`discard`], which keeps the table entry on request: [`DiscardEntry`]), maps it to the kernel partition the target disk exposes
-//! ([`find_partition`]), and renders `meta-data` ([`meta_data`]). Formatting and
+//! ([`find_partition`], checked against the entry's range), and renders `meta-data` ([`meta_data`]). Formatting and
 //! writing the files share the deploy step's private-mount machinery
 //! ([`crate::deploy::format_config_drive`], [`crate::deploy::inject_config_drive`]).
 //!
@@ -64,6 +64,20 @@ pub const META_DATA_FILENAME: &str = "meta-data";
 /// The config drive file holding the `/network-data` bytes, verbatim.
 pub const NETWORK_CONFIG_FILENAME: &str = "network-config";
 
+/// The sector size sysfs reports a partition's `start` and `size` in, whatever the disk's block size.
+const SYSFS_SECTOR_BYTES: u64 = 512;
+
+/// The config drive entry [`add_partition`] wrote to the target disk's table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AddedDrive {
+    /// The disk's logical block size, the filesystem's sector size.
+    pub block_size: u64,
+    /// The table entry.
+    pub placed: Placed,
+    /// The FAT volume serial, taken from the drive's random unique GUID.
+    pub volume_id: u32,
+}
+
 /// The config drive partition the deploy added and the kernel exposes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigDrive {
@@ -75,6 +89,8 @@ pub struct ConfigDrive {
     pub block_size: u64,
     /// The table entry [`add_partition`] wrote.
     pub placed: Placed,
+    /// The FAT volume serial the format writes.
+    pub volume_id: u32,
 }
 
 impl ConfigDrive {
@@ -113,12 +129,33 @@ pub enum ConfigDriveError {
         #[source]
         source: std::io::Error,
     },
-    /// The kernel exposes no partition with the config drive's entry number.
+    /// The kernel exposes no partition with the config drive's entry number and range.
     #[error("target disk {disk:?} exposes no config drive partition")]
     NotFound {
         /// The target disk kernel name.
         disk: String,
     },
+    /// The table was written but flushing it failed, so the entry may be on the disk.
+    #[error("flushing the config drive entry on target disk {disk:?}")]
+    Unsynced {
+        /// The target disk kernel name.
+        disk: String,
+        /// The entry that may be on the disk, for the failure cleanup.
+        added: AddedDrive,
+        /// The underlying error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+impl ConfigDriveError {
+    /// The entry a failed [`add_partition`] may have left on the disk, which the caller must discard.
+    pub fn added(&self) -> Option<AddedDrive> {
+        match self {
+            ConfigDriveError::Unsynced { added, .. } => Some(*added),
+            _ => None,
+        }
+    }
 }
 
 /// The NoCloud `meta-data` of a `Generic` deploy (§9.5 step 4). JSON is valid
@@ -150,15 +187,36 @@ pub fn meta_data(provider_id: &str, hostname: &str) -> Vec<u8> {
 
 /// Add the config drive partition at the end of `target`, zero its range, and
 /// flush (§9.5 steps 1-2). On GPT the image's backup header moves to the end first.
-pub fn add_partition(target: &TargetDisk) -> Result<(u64, Placed), ConfigDriveError> {
+/// A failed flush returns [`ConfigDriveError::Unsynced`], whose entry the caller discards.
+pub fn add_partition(target: &TargetDisk) -> Result<AddedDrive, ConfigDriveError> {
     let disk = target.kname.as_str();
     let mut dev = open_target(target)?;
     let block_size = logical_block_size(Path::new(SYSFS_BLOCK), &target.kname);
     let unique_guid = random_guid().map_err(|e| EditError::Io(e).on(disk))?;
     let placed = add_partition_on(&mut dev, block_size, target.size_bytes, unique_guid)
         .map_err(|e| e.on(disk))?;
-    dev.sync_all().map_err(|e| EditError::Io(e).on(disk))?;
-    Ok((block_size, placed))
+    let added = AddedDrive {
+        block_size,
+        placed,
+        volume_id: volume_id(&unique_guid),
+    };
+    dev.sync_all()
+        .map_err(|source| ConfigDriveError::Unsynced {
+            disk: disk.to_string(),
+            added,
+            source,
+        })?;
+    Ok(added)
+}
+
+/// The FAT volume serial for a drive with `unique_guid`, so no two drives share one.
+fn volume_id(unique_guid: &[u8; 16]) -> u32 {
+    u32::from_le_bytes([
+        unique_guid[0],
+        unique_guid[1],
+        unique_guid[2],
+        unique_guid[3],
+    ])
 }
 
 /// [`add_partition`] over any disk of `disk_bytes`, without the identity check or the flush.
@@ -195,40 +253,50 @@ fn add_partition_on<D: Read + Write + Seek>(
     Ok(placed)
 }
 
-/// The kernel partition of `target` whose number is `placed`'s entry, after the
-/// partition table was re-read (§9.5 step 3).
+/// The kernel partition of `target` whose number and range are `added`'s entry,
+/// after the partition table was re-read (§9.5 step 3).
 pub fn find_partition(
     target: &TargetDisk,
-    block_size: u64,
-    placed: Placed,
+    added: &AddedDrive,
 ) -> Result<ConfigDrive, ConfigDriveError> {
-    find_partition_in(Path::new(SYSFS_BLOCK), &target.kname, block_size, placed)
+    find_partition_in(Path::new(SYSFS_BLOCK), &target.kname, added)
 }
 
 /// [`find_partition`] over an injected `/sys/block`-shaped `block_dir`.
 fn find_partition_in(
     block_dir: &Path,
     disk: &str,
-    block_size: u64,
-    placed: Placed,
+    added: &AddedDrive,
 ) -> Result<ConfigDrive, ConfigDriveError> {
+    // The range is checked too, so a kernel parser that numbers entries differently never gets a disk formatted.
     target_partitions(block_dir, disk)
         .into_iter()
-        .find(|part| {
-            read_trimmed(&block_dir.join(disk).join(part).join("partition"))
-                .and_then(|n| n.parse::<u32>().ok())
-                == Some(placed.number)
-        })
+        .find(|part| sysfs_matches(&block_dir.join(disk).join(part), added))
         .map(|part| ConfigDrive {
             dev_number: read_trimmed(&block_dir.join(disk).join(&part).join("dev"))
                 .unwrap_or_default(),
             kname: part,
-            block_size,
-            placed,
+            block_size: added.block_size,
+            placed: added.placed,
+            volume_id: added.volume_id,
         })
         .ok_or_else(|| ConfigDriveError::NotFound {
             disk: disk.to_string(),
         })
+}
+
+/// Whether the sysfs partition directory `part` has `added`'s entry number, start and size.
+fn sysfs_matches(part: &Path, added: &AddedDrive) -> bool {
+    let read_u64 = |name: &str| read_trimmed(&part.join(name)).and_then(|v| v.parse::<u64>().ok());
+    let placed = added.placed;
+    let per_lba = added.block_size / SYSFS_SECTOR_BYTES;
+    let start = placed.first_lba.checked_mul(per_lba);
+    let size = (placed.last_lba - placed.first_lba + 1).checked_mul(per_lba);
+    read_u64("partition") == Some(u64::from(placed.number))
+        && start.is_some()
+        && read_u64("start") == start
+        && size.is_some()
+        && read_u64("size") == size
 }
 
 /// Whether [`discard`] removes the config drive's table entry after zeroing it.
@@ -243,32 +311,48 @@ pub enum DiscardEntry {
 
 /// Zero the config drive's range and, per `entry`, remove its table entry after a
 /// failed deploy (§9.5 step 6), so neither the join secret nor an empty drive is
-/// left behind. A failed zeroing returns before the entry is touched.
+/// left behind. A zeroing that fails, or does not reach the disk, returns before the entry is touched.
 pub fn discard(
     target: &TargetDisk,
-    block_size: u64,
-    placed: Placed,
+    added: &AddedDrive,
     entry: DiscardEntry,
 ) -> Result<(), ConfigDriveError> {
     let disk = target.kname.as_str();
     let mut dev = open_target(target)?;
-    discard_on(&mut dev, block_size, target.size_bytes, placed, entry).map_err(|e| e.on(disk))?;
+    let edit = DiscardEdit {
+        block_size: added.block_size,
+        disk_bytes: target.size_bytes,
+        placed: added.placed,
+        entry,
+    };
+    discard_on(&mut dev, &edit, File::sync_data).map_err(|e| e.on(disk))?;
     dev.sync_all().map_err(|e| EditError::Io(e).on(disk))
 }
 
-/// [`discard`] over any disk of `disk_bytes`, without the identity check or the flush.
-fn discard_on<D: Read + Write + Seek>(
-    dev: &mut D,
+/// What [`discard_on`] removes from a disk.
+#[derive(Clone, Copy, Debug)]
+struct DiscardEdit {
     block_size: u64,
     disk_bytes: u64,
     placed: Placed,
     entry: DiscardEntry,
+}
+
+/// [`discard`] over any disk, without the identity check or the final flush. `sync`
+/// pushes the zeroing to the disk before the table is touched, so its errors keep the entry.
+fn discard_on<D: Read + Write + Seek>(
+    dev: &mut D,
+    edit: &DiscardEdit,
+    sync: impl FnOnce(&D) -> std::io::Result<()>,
 ) -> Result<(), EditError> {
-    gpt::zero_range(dev, block_size, placed.first_lba, placed.last_lba).map_err(EditError::Io)?;
-    if entry == DiscardEntry::Keep {
+    let placed = edit.placed;
+    gpt::zero_range(dev, edit.block_size, placed.first_lba, placed.last_lba)
+        .map_err(EditError::Io)?;
+    sync(dev).map_err(EditError::Io)?;
+    if edit.entry == DiscardEntry::Keep {
         return Ok(());
     }
-    let mut table = PartitionTable::read(dev, block_size, disk_bytes)?;
+    let mut table = PartitionTable::read(dev, edit.block_size, edit.disk_bytes)?;
     table.remove_partition(placed.number);
     table.write(dev)?;
     Ok(())
@@ -338,6 +422,34 @@ mod tests {
         first_lba: 2048,
         last_lba: 18431,
     };
+    const ADDED: AddedDrive = AddedDrive {
+        block_size: 512,
+        placed: PLACED,
+        volume_id: 0x1122_3344,
+    };
+
+    /// A no-op flush for in-memory disks.
+    fn no_sync<D>(_: &D) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// The [`DiscardEdit`] of `placed` on a 512-byte-sector disk of `disk_bytes`.
+    fn edit(disk_bytes: u64, placed: Placed, entry: DiscardEntry) -> DiscardEdit {
+        DiscardEdit {
+            block_size: 512,
+            disk_bytes,
+            placed,
+            entry,
+        }
+    }
+
+    /// Write a sysfs partition directory `disk/part` with number `n`, start and size in 512-byte sectors.
+    fn sysfs_partition(root: &Path, disk: &str, part: &str, n: u32, start: u64, size: u64) {
+        write(root, &format!("{disk}/{part}/partition"), &format!("{n}\n"));
+        write(root, &format!("{disk}/{part}/start"), &format!("{start}\n"));
+        write(root, &format!("{disk}/{part}/size"), &format!("{size}\n"));
+        write(root, &format!("{disk}/{part}/dev"), &format!("8:{n}\n"));
+    }
 
     #[test]
     fn meta_data_is_a_yaml_mapping_with_exactly_the_three_keys() {
@@ -366,31 +478,72 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_partition_by_its_entry_number_on_the_target_only() {
+    fn finds_the_partition_by_its_entry_number_and_range_on_the_target_only() {
         let s = Scratch::new("cidata-find");
-        for (part, n) in [("sda1", 1), ("sda2", 2), ("sda3", 3)] {
-            write(
-                s.path(),
-                &format!("sda/{part}/partition"),
-                &format!("{n}\n"),
-            );
-            write(s.path(), &format!("sda/{part}/dev"), &format!("8:{n}\n"));
-        }
-        write(s.path(), "sdb/sdb3/partition", "3\n");
-        let drive = find_partition_in(s.path(), "sda", 512, PLACED).unwrap();
+        sysfs_partition(s.path(), "sda", "sda1", 1, 2048, 2048);
+        sysfs_partition(s.path(), "sda", "sda2", 2, 4096, 2048);
+        sysfs_partition(s.path(), "sda", "sda3", 3, 2048, 16384);
+        sysfs_partition(s.path(), "sdb", "sdb3", 3, 2048, 16384);
+        let drive = find_partition_in(s.path(), "sda", &ADDED).unwrap();
         assert_eq!(drive.kname, "sda3");
         assert_eq!(drive.dev_number, "8:3");
         assert_eq!(drive.size_bytes(), 8 << 20);
+        assert_eq!(drive.volume_id, ADDED.volume_id);
+    }
+
+    #[test]
+    fn sysfs_ranges_are_in_512_byte_sectors_on_a_4k_disk() {
+        let s = Scratch::new("cidata-4k");
+        let added = AddedDrive {
+            block_size: 4096,
+            placed: Placed {
+                number: 2,
+                first_lba: 256,
+                last_lba: 2303,
+            },
+            volume_id: 1,
+        };
+        sysfs_partition(s.path(), "nvme0n1", "nvme0n1p2", 2, 2048, 16384);
+        assert_eq!(
+            find_partition_in(s.path(), "nvme0n1", &added)
+                .unwrap()
+                .kname,
+            "nvme0n1p2"
+        );
     }
 
     #[test]
     fn not_found_when_the_kernel_does_not_expose_the_entry() {
         let s = Scratch::new("cidata-missing");
-        write(s.path(), "sda/sda1/partition", "1\n");
+        sysfs_partition(s.path(), "sda", "sda1", 1, 2048, 2048);
         assert!(matches!(
-            find_partition_in(s.path(), "sda", 512, PLACED),
+            find_partition_in(s.path(), "sda", &ADDED),
             Err(ConfigDriveError::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn not_found_when_the_entry_number_matches_but_the_range_does_not() {
+        for (start, size) in [(4096, 16384), (2048, 8192)] {
+            let s = Scratch::new("cidata-range");
+            sysfs_partition(s.path(), "sda", "sda3", 3, start, size);
+            assert!(
+                matches!(
+                    find_partition_in(s.path(), "sda", &ADDED),
+                    Err(ConfigDriveError::NotFound { .. })
+                ),
+                "start {start} size {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_volume_id_follows_the_unique_guid() {
+        assert_eq!(
+            volume_id(&[0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            0x1122_3344
+        );
+        assert_ne!(volume_id(&[0x11; 16]), volume_id(&[0x22; 16]));
     }
 
     /// Whether every byte of `placed`'s range on `disk` is zero.
@@ -460,7 +613,12 @@ mod tests {
                     add_partition_on(&mut Cursor::new(&mut disk), 512, size, GUID).unwrap();
                 scribble(&mut disk, 512, placed);
 
-                discard_on(&mut Cursor::new(&mut disk), 512, size, placed, entry).unwrap();
+                discard_on(
+                    &mut Cursor::new(&mut disk),
+                    &edit(size, placed, entry),
+                    no_sync,
+                )
+                .unwrap();
 
                 assert!(range_is_zero(&disk, 512, placed), "{entry:?}");
                 // With the entry kept, slot 2 is taken and the next drive lands in slot 3.
@@ -471,5 +629,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_zeroing_that_does_not_reach_the_disk_keeps_the_entry() {
+        let size = 64 * MIB;
+        let mut disk = crate::gpt::tests::disk_with_image(512, 32 * MIB, size, &[(2048, 4096)]);
+        let placed = add_partition_on(&mut Cursor::new(&mut disk), 512, size, GUID).unwrap();
+
+        let failed = discard_on(
+            &mut Cursor::new(&mut disk),
+            &edit(size, placed, DiscardEntry::Remove),
+            |_| Err(std::io::Error::from_raw_os_error(5)),
+        );
+
+        assert!(matches!(failed, Err(EditError::Io(_))));
+        assert_ne!(
+            entry_after(&mut disk, 512, size),
+            Some(placed.number),
+            "the entry stays so the release wipe can find the partition"
+        );
     }
 }

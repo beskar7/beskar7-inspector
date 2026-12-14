@@ -114,6 +114,10 @@ impl MbrTable {
         if (0..PRIMARY_SLOTS).any(|i| table.record(i)[REC_TYPE] == PROTECTIVE_TYPE) {
             return Err(MbrError::Protective);
         }
+        // A filesystem written straight to the disk (a superfloppy) also ends in 0x55AA; it is no table.
+        if !(0..PRIMARY_SLOTS).any(|i| is_used(table.record(i))) {
+            return Err(MbrError::NoMbr);
+        }
         if table.disk_lbas > MAX_ADDRESSABLE_LBAS {
             return Err(MbrError::DiskTooLarge);
         }
@@ -134,7 +138,7 @@ impl MbrTable {
     fn last_used_lba(&self) -> u64 {
         (0..PRIMARY_SLOTS)
             .map(|i| self.record(i))
-            .filter(|r| r[REC_TYPE] != EMPTY_TYPE && size_lbas(r) > 0)
+            .filter(|r| is_used(r))
             .map(|r| start_lba(r) + size_lbas(r) - 1)
             .max()
             .unwrap_or(0)
@@ -194,6 +198,11 @@ impl MbrTable {
         dev.flush()?;
         Ok(())
     }
+}
+
+/// Whether a partition record describes a partition: a type and a size.
+fn is_used(record: &[u8]) -> bool {
+    record[REC_TYPE] != EMPTY_TYPE && size_lbas(record) > 0
 }
 
 fn start_lba(record: &[u8]) -> u64 {
@@ -276,6 +285,21 @@ pub(crate) mod tests {
                 "the image's slot is untouched"
             );
         }
+    }
+
+    #[test]
+    fn a_signature_without_a_used_slot_is_no_mbr() {
+        let mut superfloppy = disk_with_mbr(4 * MIB, &[]);
+        assert!(matches!(
+            MbrTable::read(&mut Cursor::new(&mut superfloppy), 512, 4 * MIB),
+            Err(MbrError::NoMbr)
+        ));
+        let mut typed_but_empty = disk_with_mbr(4 * MIB, &[]);
+        typed_but_empty[FIRST_RECORD + REC_TYPE] = LINUX;
+        assert!(matches!(
+            MbrTable::read(&mut Cursor::new(&mut typed_but_empty), 512, 4 * MIB),
+            Err(MbrError::NoMbr)
+        ));
     }
 
     #[test]

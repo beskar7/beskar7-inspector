@@ -172,14 +172,46 @@ impl GptTable {
         if original_alternate >= disk_lbas {
             return Err(GptError::ImageLargerThanDisk);
         }
-        Ok(GptTable {
+        let table = GptTable {
             block_size,
             disk_lbas,
             mbr,
             header,
             entries,
             original_alternate,
-        })
+        };
+        if !table.is_consistent() {
+            return Err(GptError::BadGpt);
+        }
+        Ok(table)
+    }
+
+    /// Whether the header's regions are ordered and every used entry lies in the usable
+    /// range, so a CRC-valid but malformed image cannot steer [`write`](Self::write)
+    /// onto the MBR, a header, the entry array, or the config drive.
+    fn is_consistent(&self) -> bool {
+        let first_usable = u64_at(&self.header, HDR_FIRST_USABLE);
+        let last_usable = u64_at(&self.header, HDR_LAST_USABLE);
+        let Some(entries_end) =
+            u64_at(&self.header, HDR_ENTRIES_LBA).checked_add(self.entries_lbas())
+        else {
+            return false;
+        };
+        let regions_ordered = entries_end <= first_usable
+            && first_usable <= last_usable
+            && last_usable < self.original_alternate;
+        regions_ordered
+            && self.used_entries().all(|e| {
+                let (first, last) = (u64_at(e, ENT_FIRST), u64_at(e, ENT_LAST));
+                first_usable <= first && first <= last && last <= last_usable
+            })
+    }
+
+    /// The entries whose type GUID is not zero.
+    fn used_entries(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries
+            .chunks_exact(self.entry_size())
+            .filter(|e| e[ENT_TYPE..ENT_TYPE + 16] != [0u8; 16])
     }
 
     fn entry_size(&self) -> usize {
@@ -200,9 +232,7 @@ impl GptTable {
 
     /// The last LBA any used entry occupies, or 0 without one.
     fn last_used_lba(&self) -> u64 {
-        self.entries
-            .chunks_exact(self.entry_size())
-            .filter(|e| e[ENT_TYPE..ENT_TYPE + 16] != [0u8; 16])
+        self.used_entries()
             .map(|e| u64_at(e, ENT_LAST))
             .max()
             .unwrap_or(0)
@@ -210,9 +240,7 @@ impl GptTable {
 
     /// Whether `lba` lies inside a used entry.
     fn in_use(&self, lba: u64) -> bool {
-        self.entries
-            .chunks_exact(self.entry_size())
-            .filter(|e| e[ENT_TYPE..ENT_TYPE + 16] != [0u8; 16])
+        self.used_entries()
             .any(|e| (u64_at(e, ENT_FIRST)..=u64_at(e, ENT_LAST)).contains(&lba))
     }
 
@@ -290,7 +318,8 @@ impl GptTable {
 
     /// Write the entry tables, both headers and the protective MBR to `dev`, with
     /// fresh CRCs. A backup header moved by [`relocate_backup`](Self::relocate_backup)
-    /// has its old copy zeroed when it lies in free space.
+    /// has its old copy zeroed when it lies in free space, before the new backup is
+    /// written, so the zeroing never lands on the new backup array.
     pub fn write<D: Write + Seek>(&self, dev: &mut D) -> Result<(), GptError> {
         let bs = self.block_size;
         let entries_crc = crc32(&self.entries);
@@ -317,6 +346,9 @@ impl GptTable {
             put_u32(&mut mbr, MBR_SIZE_LBA, size);
         }
 
+        if self.original_alternate != alternate && !self.in_use(self.original_alternate) {
+            write_at(dev, self.original_alternate * bs, &vec![0u8; bs as usize])?;
+        }
         write_at(dev, (alternate - self.entries_lbas()) * bs, &self.entries)?;
         write_at(dev, alternate * bs, &padded(&backup, bs))?;
         write_at(
@@ -326,9 +358,6 @@ impl GptTable {
         )?;
         write_at(dev, bs, &padded(&primary, bs))?;
         write_at(dev, 0, &mbr)?;
-        if self.original_alternate != alternate && !self.in_use(self.original_alternate) {
-            write_at(dev, self.original_alternate * bs, &vec![0u8; bs as usize])?;
-        }
         dev.flush()?;
         Ok(())
     }
@@ -623,6 +652,130 @@ pub(crate) mod tests {
         table.write(&mut dev).unwrap();
         let reread = GptTable::read(&mut dev, 512, 64 * MIB).unwrap();
         assert_eq!(reread.last_used_lba(), 4096);
+    }
+
+    /// Whether the backup entry array `disk`'s backup header points at matches its CRC.
+    fn backup_array_is_intact(disk: &[u8], block_size: u64) -> bool {
+        let bs = block_size as usize;
+        let backup = backup_header(disk, block_size);
+        let len =
+            u32_at(&backup, HDR_ENTRY_COUNT) as usize * u32_at(&backup, HDR_ENTRY_SIZE) as usize;
+        let at = u64_at(&backup, HDR_ENTRIES_LBA) as usize * bs;
+        crc32(&disk[at..at + len]) == u32_at(&backup, HDR_ENTRIES_CRC)
+    }
+
+    #[test]
+    fn the_new_backup_array_survives_an_old_backup_header_inside_it() {
+        for bs in [512u64, 4096] {
+            let size = 64 * MIB;
+            let entries_lbas = (128 * 128u64).div_ceil(bs);
+            for short in 1..=entries_lbas {
+                let image = size - short * bs;
+                let mut disk = disk_with_image(bs, image, size, &[(MIB / bs, (16 * MIB) / bs)]);
+                let mut dev = Cursor::new(&mut disk);
+                let mut table = GptTable::read(&mut dev, bs, size).unwrap();
+                table.relocate_backup().unwrap();
+                table.add_partition(&cidata(8 * MIB)).unwrap();
+                table.write(&mut dev).unwrap();
+
+                assert!(
+                    backup_array_is_intact(dev.get_ref(), bs),
+                    "block size {bs}, image {short} LBAs short of the disk end"
+                );
+                GptTable::read(&mut dev, bs, size).unwrap();
+            }
+        }
+    }
+
+    /// Apply `edit` to the primary header and entries of `disk`, then store the
+    /// entries where the edited header points and reseal both CRCs, as a malformed
+    /// but CRC-valid image would.
+    fn reseal(disk: &mut [u8], block_size: u64, edit: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>)) {
+        let bs = block_size as usize;
+        let mut header = disk[bs..bs + 92].to_vec();
+        let len =
+            u32_at(&header, HDR_ENTRY_COUNT) as usize * u32_at(&header, HDR_ENTRY_SIZE) as usize;
+        let at = u64_at(&header, HDR_ENTRIES_LBA) as usize * bs;
+        let mut entries = disk[at..at + len].to_vec();
+        edit(&mut header, &mut entries);
+        let at = u64_at(&header, HDR_ENTRIES_LBA) as usize * bs;
+        disk[at..at + len].copy_from_slice(&entries);
+        put_u32(&mut header, HDR_ENTRIES_CRC, crc32(&entries));
+        seal(&mut header);
+        disk[bs..bs + 92].copy_from_slice(&header);
+    }
+
+    /// An edit of a primary header and its entries, for [`reseal`].
+    type HeaderEdit = Box<dyn Fn(&mut Vec<u8>, &mut Vec<u8>)>;
+
+    #[test]
+    fn refuses_a_crc_valid_header_whose_regions_are_not_ordered() {
+        let size = 64 * MIB;
+        let image_lbas = (32 * MIB) / 512;
+        let cases: [(&str, HeaderEdit); 8] = [
+            (
+                "alternate on the MBR",
+                Box::new(|h, _| put_u64(h, HDR_ALTERNATE_LBA, 0)),
+            ),
+            (
+                "alternate on the primary header",
+                Box::new(|h, _| put_u64(h, HDR_ALTERNATE_LBA, 1)),
+            ),
+            (
+                "alternate in the primary array",
+                Box::new(|h, _| put_u64(h, HDR_ALTERNATE_LBA, 20)),
+            ),
+            (
+                "entry array in the free tail",
+                Box::new(move |h, _| put_u64(h, HDR_ENTRIES_LBA, image_lbas + 100)),
+            ),
+            (
+                "first usable after last usable",
+                Box::new(|h, _| {
+                    let past = u64_at(h, HDR_LAST_USABLE) + 1;
+                    put_u64(h, HDR_FIRST_USABLE, past);
+                }),
+            ),
+            (
+                "first usable inside the entry array",
+                Box::new(|h, _| put_u64(h, HDR_FIRST_USABLE, 3)),
+            ),
+            (
+                "an entry with first after last",
+                Box::new(|_, e| {
+                    put_u64(&mut e[..128], ENT_FIRST, 4096);
+                    put_u64(&mut e[..128], ENT_LAST, 2048);
+                }),
+            ),
+            (
+                "an entry past last usable",
+                Box::new(|h, e| {
+                    let past = u64_at(h, HDR_LAST_USABLE) + 1;
+                    put_u64(&mut e[..128], ENT_LAST, past);
+                }),
+            ),
+        ];
+        for (name, edit) in cases {
+            let mut disk = disk_with_image(512, 32 * MIB, size, &[(2048, 4096)]);
+            reseal(&mut disk, 512, |h, e| edit(h, e));
+            assert!(
+                matches!(
+                    GptTable::read(&mut Cursor::new(&mut disk), 512, size),
+                    Err(GptError::BadGpt)
+                ),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unused_entry_is_not_checked_against_the_usable_range() {
+        let size = 64 * MIB;
+        let mut disk = disk_with_image(512, 32 * MIB, size, &[(2048, 4096)]);
+        reseal(&mut disk, 512, |_, e| {
+            put_u64(&mut e[128..256], ENT_LAST, u64::MAX)
+        });
+        GptTable::read(&mut Cursor::new(&mut disk), 512, size).unwrap();
     }
 
     #[test]

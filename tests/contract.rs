@@ -10,8 +10,10 @@
 use beskar7_inspector::cmdline::{BootMode, BootParams, ImageLayout};
 use beskar7_inspector::config_drive::{
     self, BASIC_DATA_TYPE_GUID, CONFIG_DRIVE_ALIGN_BYTES, CONFIG_DRIVE_LABEL,
-    CONFIG_DRIVE_MIN_BYTES, META_DATA_FILENAME, NETWORK_CONFIG_FILENAME, USER_DATA_FILENAME,
+    CONFIG_DRIVE_MIN_BYTES, MBR_FAT16_LBA_TYPE, META_DATA_FILENAME, NETWORK_CONFIG_FILENAME,
+    USER_DATA_FILENAME,
 };
+use beskar7_inspector::deploy::MOUNT_OPTIONS;
 use beskar7_inspector::esp::guid_string;
 use beskar7_inspector::report::InspectionReport;
 use beskar7_inspector::CONTRACT_VERSION;
@@ -291,6 +293,8 @@ fn config_drive_matches_the_golden_artifact() {
         part["gptType"].as_str().unwrap().to_lowercase(),
         guid_string(&BASIC_DATA_TYPE_GUID)
     );
+    assert_eq!(part["mbrType"], format!("{MBR_FAT16_LBA_TYPE:#04x}"));
+    assert_eq!(part["mountOptions"], serde_json::json!(MOUNT_OPTIONS));
 
     let files = &fixture["files"];
     assert_eq!(files["userData"]["path"], format!("/{USER_DATA_FILENAME}"));
