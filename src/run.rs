@@ -146,7 +146,7 @@ pub enum RunError {
     #[error(transparent)]
     ConfigDrive(#[from] ConfigDriveError),
     /// A `Generic` step failed after the config drive was added; its reason names the drive (v5 §9.5 step 6).
-    #[error("config drive step {step:?}")]
+    #[error("config drive step {step:?}: {source}")]
     ConfigDriveStep {
         /// The step that failed.
         step: DriveStep,
@@ -1020,6 +1020,24 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+
+    #[test]
+    fn config_drive_step_display_keeps_the_cause() {
+        let failure = RunError::ConfigDriveStep {
+            step: DriveStep::Format,
+            source: Box::new(RunError::Deploy(DeployError::DeviceIdentityMismatch {
+                path: "/dev/vda".into(),
+                expected: "252:0".into(),
+                found: "252:16".into(),
+            })),
+        };
+        let line = failure.to_string();
+        assert!(line.starts_with("config drive step Format: "), "{line}");
+        assert!(
+            line.contains("/dev/vda") && line.contains("252:16"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn poll_budget_divides_timeout_by_interval() {
