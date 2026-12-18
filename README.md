@@ -301,6 +301,16 @@ copied:
 The image build fails if it would ship a firmware file that those `WHENCE`
 entries do not cover.
 
+### Package versions
+
+The base images are pinned by digest, but the build installs the kernel, the
+firmware and the build tools with `apk add` from the live Alpine repositories.
+Each build records what it installed in `packages.tsv`: every package of both
+build stages with its version, its aports commit and the apk checksum that pins
+its contents. It ships in `initrd.img` at `/licenses/packages.tsv`, in the
+image at `/packages.tsv` and as a release asset. This identifies the inputs of a build; it does not make
+the build bit-for-bit reproducible.
+
 ### Rust licensing
 
 `/init` is a static binary. It links the Rust crates in `Cargo.lock` that the
