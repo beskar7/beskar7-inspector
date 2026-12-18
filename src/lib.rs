@@ -22,6 +22,7 @@ pub mod logger;
 pub mod mbr;
 pub mod modules;
 pub mod net;
+pub mod oci;
 pub mod oem;
 pub mod partition_table;
 pub mod probe;
@@ -37,4 +38,4 @@ pub mod target_disk;
 /// Changing the wire format, auth, endpoints, or cmdline parameters is a
 /// contract version change that must be coordinated across both repos and the
 /// shared golden fixture (see that document's "Versioning and anti-drift").
-pub const CONTRACT_VERSION: &str = "v5";
+pub const CONTRACT_VERSION: &str = "v5.2";

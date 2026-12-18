@@ -54,7 +54,7 @@ container image accordingly — so you can pull the right one without guessing:
 
 ```bash
 # the contract version your controller speaks: test/contract/VERSION in the beskar7 repo
-docker pull ghcr.io/beskar7/beskar7-inspector:contract-v5
+docker pull ghcr.io/beskar7/beskar7-inspector:contract-v5.2
 ```
 
 Images from v0.5.1 on are published under `ghcr.io/beskar7`. Images up to v0.5.0
@@ -65,13 +65,13 @@ air-gapped mirrors). It has no base image and nothing to run, so copy the files 
 of it:
 
 ```bash
-cid=$(docker create ghcr.io/beskar7/beskar7-inspector:contract-v5)
+cid=$(docker create ghcr.io/beskar7/beskar7-inspector:contract-v5.2)
 docker cp $cid:/vmlinuz . && docker cp $cid:/initrd.img . && docker rm $cid
 ```
 
 Building from source is still supported — see [Build, test, lint](#build-test-lint).
 
-## How it works (contract v5)
+## How it works (contract v5.2)
 
 Beskar7 renders a per-host iPXE script that boots this image with the `beskar7.*`
 parameters on the kernel cmdline. The inspector then runs two phases:
@@ -88,6 +88,21 @@ parameters on the kernel cmdline. The inspector then runs two phases:
    the join secret), the provider-id and the network data into the image's
    `COS_OEM` partition, and `reboot(2)` into
    the provisioned OS.
+
+   The image can also come from an OCI registry (v5.2), with
+   `beskar7.target=oci://<registry>/<repository>[:<tag>]` and
+   `beskar7.target-digest` set to the digest of its manifest. Such an image is
+   stored in chunks, so only the parts of the disk that hold data are downloaded.
+   The inspector fetches the manifest by digest (the tag is only logged) and
+   checks it, the image config and the disk size before it opens the disk. It
+   then zeroes every range up to the image size that no chunk covers, since the
+   disk can hold a previous tenant's data, and streams each chunk to its offset
+   while verifying its size and SHA-256. A broken chunk download is tried up to
+   three times; a digest mismatch fails the deploy at once. The registry must
+   allow anonymous pulls. It is tried over https first, then over plain http when
+   no TLS connection can be made. Redirects are followed (at most five per
+   request), and the registry token is never sent to another host. The 16 GiB
+   limit of http(s) images does not apply.
 
    With `beskar7.layout=generic` (v5, for Ubuntu, Debian or RHEL-like cloud
    images) there is no `COS_OEM`. The inspector adds an 8 MiB partition at the
@@ -179,7 +194,7 @@ The wire contract — endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior — is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v5** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v5.2** (`CONTRACT_VERSION` in `src/lib.rs`).
 
 ## Console output
 
@@ -328,9 +343,9 @@ firmware they declare, and the mountpoints it needs), and
 takes the kernel from Alpine's `linux-lts`. An operator serves these two files to
 the boot infrastructure the controller's iPXE script points at.
 
-> **Status:** the inspector is feature-complete against contract v5 (incl. the
+> **Status:** the inspector is feature-complete against contract v5.2 (incl. the
 > provisioning-complete and provision-failed callbacks, clean mode, inspect mode
-> and the `Generic` config drive) and fully unit- and
+> the `Generic` config drive and `oci://` images) and fully unit- and
 > contract-tested. `make test-vm` smoke-boots the image in QEMU (Phase 1 only —
 > without a live callback the run stops after cmdline parsing).
 > End-to-end boot (PXE → inspect → provision
@@ -345,6 +360,7 @@ src/probe/          native hardware probing (SMBIOS/DMI + /sys + /proc)
 src/report.rs       serde structs that serialize to the contract report schema
 src/client.rs       rustls callback client: POST report (202), GET bootstrap
 src/image.rs        digest-pinned streaming target-image fetch
+src/oci/            target images from an OCI registry: reference, registry client, manifest checks, chunked write
 src/logger.rs       console logger: every active console, one line format
 src/target_disk.rs  target-disk selection
 src/clean.rs        clean mode: zero both ends of every eligible disk and partition
