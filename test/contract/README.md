@@ -17,6 +17,7 @@ pins the immutable beskar7 git tag they were taken from.
 | `golden_network_data_artifact.json` | the `/network-data` endpoint (path, cap, `200`/`404`/`409`) and the `/oem/beskar7/network-data` `COS_OEM` artifact the inspector writes (v4.3, §4.6, §9.1 5.4) |
 | `golden_generic_boot_cmdline.txt` | the byte-exact iPXE `/boot` render of a `Generic` machine, with `beskar7.layout=generic beskar7.hostname` (v5, §5) and `beskar7.handoff=power-off` (v5.2) |
 | `golden_config_drive_artifact.json` | descriptor of the `CIDATA` config drive the inspector adds for `Generic` (placement, size, types, files, `meta-data`) (v5, §9.5) |
+| `golden_oci_boot_cmdline.txt` | the byte-exact iPXE `/boot` render for an `oci://` image (v5.2, §5/§8.3) |
 
 ## Dual-repo anti-drift (Option D)
 
@@ -31,7 +32,7 @@ and the consumer (the controller) drifting apart. Two mechanisms enforce it:
 
   | Repo | Test | Asserts |
   |---|---|---|
-  | beskar7-inspector | `tests/contract.rs`, `src/{cmdline,client,deploy}.rs` | the report round-trips losslessly and emits the expected aggregates; `beskar7.provider-id` parses from the golden cmdline; the inspect cmdline parses as inspect mode; both claim cmdlines parse to the power-off handoff and the inspect one to none; the four v4.5 report fields decode and are omitted when unknown; the v5.1 `pciDevices` decode sorted, in their hex forms, with the expected bridge and GPU counts; the `provider-id` artifact is written 0600/root, no trailing newline, matching the golden artifact; the `/network-data` path, cap and statuses match, and the `network-data` artifact is written 0600/root, byte-verbatim; `CONTRACT_VERSION == VERSION.trim()` |
+  | beskar7-inspector | `tests/contract.rs`, `src/{cmdline,client,deploy}.rs` | the report round-trips losslessly and emits the expected aggregates; `beskar7.provider-id` parses from the golden cmdline; the inspect cmdline parses as inspect mode; both claim cmdlines parse to the power-off handoff and the inspect one to none; the `oci://` target parses as a valid reference; the four v4.5 report fields decode and are omitted when unknown; the v5.1 `pciDevices` decode sorted, in their hex forms, with the expected bridge and GPU counts; the `provider-id` artifact is written 0600/root, no trailing newline, matching the golden artifact; the `/network-data` path, cap and statuses match, and the `network-data` artifact is written 0600/root, byte-verbatim; `CONTRACT_VERSION == VERSION.trim()` |
   | beskar7 | `controllers/*_contract_test.go` | the same bytes decode into the Go types, round-trip, and the renders match `buildBootIPXEScript`/`providerID()` |
 
 Adopting a new contract version means bumping `CONTRACT_REF` + `VERSION` and

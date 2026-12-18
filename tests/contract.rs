@@ -15,6 +15,8 @@ use beskar7_inspector::config_drive::{
 };
 use beskar7_inspector::deploy::MOUNT_OPTIONS;
 use beskar7_inspector::esp::guid_string;
+use beskar7_inspector::image::Sha256Digest;
+use beskar7_inspector::oci::reference::OciReference;
 use beskar7_inspector::report::InspectionReport;
 use beskar7_inspector::CONTRACT_VERSION;
 
@@ -39,6 +41,9 @@ const GOLDEN_INSPECT_BOOT_CMDLINE: &str =
 /// The v5 fixture: the byte-exact `/boot` render of a `Generic` machine.
 const GOLDEN_GENERIC_BOOT_CMDLINE: &str =
     include_str!("../test/contract/golden_generic_boot_cmdline.txt");
+
+/// The v5.2 fixture: the byte-exact `/boot` render for an `oci://` image.
+const GOLDEN_OCI_BOOT_CMDLINE: &str = include_str!("../test/contract/golden_oci_boot_cmdline.txt");
 
 /// The v5 fixture: the `CIDATA` config drive the inspector writes for `Generic`.
 const GOLDEN_CONFIG_DRIVE_ARTIFACT: &str =
@@ -297,6 +302,23 @@ fn golden_claim_boot_cmdlines_carry_the_power_off_handoff() {
         let params = BootParams::parse(kernel_line).expect("golden kernel cmdline parses");
         assert_eq!(params.handoff, want, "{name}");
     }
+}
+
+/// The v5.2 render carries an `oci://` target the inspector accepts (§5, §8.3).
+#[test]
+fn golden_oci_boot_cmdline_parses_to_a_valid_reference() {
+    let kernel_line = GOLDEN_OCI_BOOT_CMDLINE
+        .lines()
+        .find(|l| l.trim_start().starts_with("kernel "))
+        .expect("golden oci boot script has a kernel line");
+    let params = BootParams::parse(kernel_line).expect("golden oci cmdline parses");
+    assert_eq!(params.mode, BootMode::Provision);
+    assert_eq!(params.layout, ImageLayout::Kairos);
+    let reference = OciReference::parse(&params.target).expect("valid reference");
+    assert_eq!(reference.registry, "registry.example.invalid");
+    assert_eq!(reference.repository, "images/kairos");
+    assert_eq!(reference.tag.as_deref(), Some("v1"));
+    assert!(Sha256Digest::parse(&params.target_digest).is_ok());
 }
 
 /// The Kairos render still parses to the `COS_OEM` layout (§5: absent means `kairos`).

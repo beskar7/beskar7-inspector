@@ -20,7 +20,7 @@ the boot infrastructure the controller's iPXE script points at.
 
 > **Status:** the inspector implements contract v5.2 (the provisioning-complete
 > and provision-failed callbacks, clean mode, inspect mode, the `Generic`
-> config drive, PCI devices in the report and the power-off handoff). This repository's CI runs `cargo fmt --check`, `cargo clippy
+> config drive, PCI devices in the report, the power-off handoff and `oci://` images). This repository's CI runs `cargo fmt --check`, `cargo clippy
 > -D warnings`, `cargo test --all-targets` (unit and contract-fixture tests), a
 > build on the minimum supported Rust version, and a byte-for-byte check of the
 > vendored contract fixtures against Beskar7's `contract/v5.2` tag. No CI job
@@ -40,6 +40,7 @@ src/probe/          native hardware probing (SMBIOS/DMI + /sys + /proc)
 src/report.rs       serde structs that serialize to the contract report schema
 src/client.rs       rustls callback client: POST report (202), GET bootstrap
 src/image.rs        digest-pinned streaming target-image fetch
+src/oci/            target images from an OCI registry: reference, registry client, manifest checks, chunked write
 src/logger.rs       console logger: every active console, one line format
 src/target_disk.rs  target-disk selection
 src/clean.rs        clean mode: zero both ends of every eligible disk and partition
