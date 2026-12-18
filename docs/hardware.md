@@ -26,8 +26,8 @@ Drivers that need device firmware get it from the image. At build time, every
 firmware file the shipped modules declare is copied into `/lib/firmware`, where
 the kernel loads it directly.
 
-The image has been boot-tested on QEMU's emulated NVMe, AHCI, PIIX and PVSCSI
-controllers and its igb, e1000e, e1000, vmxnet3 and virtio NICs. On physical
+The image has been boot-tested on QEMU's emulated NVMe, AHCI, PIIX, PVSCSI and
+MegaRAID controllers and its igb, e1000e, e1000, vmxnet3 and virtio NICs. On physical
 hardware only `i40e` (Intel X710) and NVMe have run, on the server in Beskar7's
 [tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list, with
 inspector v0.7.0. The other drivers are the kernel's upstream drivers and have
