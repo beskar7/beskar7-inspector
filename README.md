@@ -273,6 +273,10 @@ binaries:
 license texts are in [`licenses/kernel/`](licenses/kernel/), and ship in the image and in
 `initrd.img` at `/licenses/kernel/` and in the release asset `kernel-licenses.tar.gz`.
 
+The modules carry Alpine's module signatures, made with the signing key of Alpine's
+kernel build. This project does not hold that key, and the published source does not
+contain it, so a module rebuilt from that source is not signed with it.
+
 Releases up to v0.5.1 have the same source attached to their release pages. Their images
 also contain an Alpine userland, whose source is attached as
 `alpine-userland-<release>-source.tar`.
@@ -296,6 +300,23 @@ copied:
 
 The image build fails if it would ship a firmware file that those `WHENCE`
 entries do not cover.
+
+### Rust licensing
+
+`/init` is a static binary. It links the Rust crates in `Cargo.lock` that the
+build for `x86_64-unknown-linux-musl` uses, and parts of the Rust toolchain: the
+standard library, musl libc, LLVM libunwind and LLVM compiler-rt start files. All
+are under permissive licences. Their texts ship in `initrd.img` and the image:
+
+- `/licenses/rust/`: each linked crate's licence and notice files, collected at
+  build time by [`scripts/rust-licenses.sh`](scripts/rust-licenses.sh), with an
+  index in `CRATES.tsv`. The build fails if a linked crate ships no licence file;
+  the same check runs in CI on every pull request.
+- `/licenses/rust-toolchain/`: the toolchain's texts, described in
+  [`licenses/rust-toolchain/README.md`](licenses/rust-toolchain/README.md).
+
+The inspector's own licence is at `/licenses/beskar7-inspector/LICENSE` in
+`initrd.img`, and at `/LICENSE` in the image.
 
 ## Security posture
 
@@ -375,7 +396,9 @@ tests/contract.rs   golden-fixture report round-trip (shared with beskar7)
 modules.list        the curated kernel modules the image ships
 firmware-licenses/  licence texts + WHENCE mapping for the shipped firmware
 licenses/kernel/    the kernel's license texts and where its source is published
-scripts/            collects the kernel source each release publishes
+licenses/rust-toolchain/  licence texts of the Rust toolchain parts linked into /init
+scripts/            collects the kernel source each release publishes, and the
+                    licence texts of the crates linked into /init
 ```
 
 ## Contributing
@@ -392,5 +415,6 @@ Copyright 2026 The Beskar7 Authors.
 
 The inspector is licensed under the [Apache License, Version 2.0](LICENSE). The boot
 artifacts also carry third-party components under their own licenses: the Linux kernel
-and its modules (see [Kernel licensing](#kernel-licensing)), and the firmware described
-in [Firmware licensing](#firmware-licensing).
+and its modules (see [Kernel licensing](#kernel-licensing)), the firmware described in
+[Firmware licensing](#firmware-licensing), and the Rust crates and toolchain parts
+linked into `/init` (see [Rust licensing](#rust-licensing)).

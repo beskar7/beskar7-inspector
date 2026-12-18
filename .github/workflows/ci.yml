@@ -40,6 +40,12 @@ jobs:
       - name: Test (unit + contract)
         run: cargo test --all-targets --verbose
 
+      # The image build runs the same script; here a crate without a licence text fails the pull request.
+      - name: Licence texts of the crates linked into /init
+        run: |
+          cargo fetch --locked --target x86_64-unknown-linux-musl
+          sh scripts/rust-licenses.sh "$RUNNER_TEMP/rust-licenses" licenses/rust-overrides
+
   # Enforce the MSRV the manifest declares. Without this the number is decorative:
   # `rust-version` was 1.74 for months while the crate could not build below 1.86,
   # because CI only ever used `stable` and the image builds with a current Rust.
