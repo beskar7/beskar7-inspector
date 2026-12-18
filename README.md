@@ -300,7 +300,12 @@ entries do not cover.
   insecure-skip-verify on the report/bootstrap path.
 - The **target image is integrity-checked by content digest**, not TLS — it may
   be served over plain HTTP and is gated by `beskar7.target-digest`; the inspector
-  never boots a non-matching image.
+  never boots a non-matching image. It writes the image to disk as it downloads it,
+  so after a mismatch the bytes already written stay on the disk: it reports the
+  failure, injects no join secret, registers no boot entry and stops without
+  rebooting, but it does not make the disk unbootable. Beskar7's
+  [security policy](https://github.com/beskar7/beskar7/blob/main/SECURITY.md#known-limitations-by-design-not-vulnerabilities)
+  says how to handle such a host.
 - The **join secret** is written only to a `0600`/root file on the verified
   `COS_OEM` partition (or, for `beskar7.layout=generic`, to `user-data` on the
   `CIDATA` config drive the inspector adds to the target disk; vfat has no file
@@ -364,6 +369,14 @@ firmware-licenses/  licence texts + WHENCE mapping for the shipped firmware
 licenses/kernel/    the kernel's license texts and where its source is published
 scripts/            collects the kernel source each release publishes
 ```
+
+## Contributing
+
+Contributions are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has the inspector's build and test steps and points to
+the project-wide guide. Open issues in [`beskar7/beskar7`](https://github.com/beskar7/beskar7/issues), and report
+vulnerabilities privately as [SECURITY.md](SECURITY.md) describes. The project's
+[governance](https://github.com/beskar7/beskar7/blob/main/GOVERNANCE.md),
+[maintainers](MAINTAINERS.md) and [Code of Conduct](CODE_OF_CONDUCT.md) are shared with `beskar7`.
 
 ## License
 
