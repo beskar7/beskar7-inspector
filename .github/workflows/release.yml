@@ -142,6 +142,12 @@ jobs:
           docker cp "$cid:/initrd.img" dist/initrd.img
           docker cp "$cid:/kernel-version.txt" dist/kernel-version.txt
           docker cp "$cid:/kernel-source.txt" dist/kernel-source.txt
+          docker cp "$cid:/packages.tsv" dist/packages.tsv
+          # The licence texts exactly as the image and the initrd carry them.
+          mkdir -p notices
+          docker cp "$cid:/licenses/rust" notices/rust
+          docker cp "$cid:/licenses/rust-toolchain" notices/rust-toolchain
+          docker cp "$cid:/firmware-licenses" notices/firmware
           docker rm "$cid" > /dev/null
           printf '%s\n' "${CONTRACT_VERSION}" > dist/contract-version.txt
 
@@ -167,6 +173,10 @@ jobs:
             "linux-lts@${version}@${commit}"
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C licenses -cf - kernel \
             | gzip -n > dist/kernel-licenses.tar.gz
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C notices -cf - rust rust-toolchain \
+            | gzip -n > dist/rust-licenses.tar.gz
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C notices -cf - firmware \
+            | gzip -n > dist/firmware-licenses.tar.gz
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "source_tar=$source_tar" >> "$GITHUB_OUTPUT"
 
@@ -175,6 +185,7 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum vmlinuz initrd.img contract-version.txt kernel-source.txt kernel-licenses.tar.gz \
+            rust-licenses.tar.gz firmware-licenses.tar.gz packages.tsv \
             "${{ steps.kernel.outputs.source_tar }}" > sha256sums.txt
           echo "--- artifacts ---"; ls -lh; echo; cat sha256sums.txt
 
@@ -297,6 +308,15 @@ jobs:
             echo "source is attached to this release as \`${{ steps.kernel.outputs.source_tar }}\` and published as the image"
             echo "\`${base}:${ver}-source\`. The license texts are in \`kernel-licenses.tar.gz\`."
             echo
+            echo "\`initrd.img\` also carries device firmware from Alpine's \`linux-firmware-*\` packages, redistributed"
+            echo "under its vendors' terms. Those licence texts are in \`firmware-licenses.tar.gz\`, and in the initrd at"
+            echo "\`/lib/firmware/LICENSES/\`."
+            echo
+            echo "\`/init\` statically links Rust crates, the Rust standard library, musl and LLVM libunwind. Their licence"
+            echo "texts are in \`rust-licenses.tar.gz\`, and in the initrd at \`/licenses/rust/\` and \`/licenses/rust-toolchain/\`."
+            echo
+            echo "\`packages.tsv\` lists every Alpine package the build installed, with its version, aports commit and checksum."
+            echo
             echo "### Verifying"
             echo
             echo "The image is signed (keyless/OIDC) and \`sha256sums.txt\` carries a cosign bundle:"
@@ -354,6 +374,7 @@ jobs:
             dist/vmlinuz dist/initrd.img dist/sha256sums.txt dist/contract-version.txt \
             dist/sha256sums.txt.cosign.bundle \
             dist/kernel-source.txt dist/kernel-licenses.tar.gz \
+            dist/rust-licenses.tar.gz dist/firmware-licenses.tar.gz dist/packages.tsv \
             "dist/${{ steps.kernel.outputs.source_tar }}"
 
       - name: Upload artifacts (dry-run / inspection)

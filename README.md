@@ -325,6 +325,9 @@ are under permissive licences. Their texts ship in `initrd.img` and the image:
 - `/licenses/rust-toolchain/`: the toolchain's texts, described in
   [`licenses/rust-toolchain/README.md`](licenses/rust-toolchain/README.md).
 
+Each release also attaches them as `rust-licenses.tar.gz`, and the firmware
+licence texts as `firmware-licenses.tar.gz`.
+
 The inspector's own licence is at `/licenses/beskar7-inspector/LICENSE` in
 `initrd.img`, and at `/LICENSE` in the image.
 
