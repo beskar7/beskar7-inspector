@@ -39,4 +39,4 @@ contract fixture check and the supply-chain checks.
 - **Kernel modules and firmware.** A new module goes into [modules.list](modules.list), and the firmware it needs must
   be covered by [firmware-licenses/WHENCE](firmware-licenses/WHENCE), with its licence text in
   [firmware-licenses/](firmware-licenses/).
-- **Documentation.** The [README](README.md) describes only what the inspector does today.
+- **Documentation.** The [README](README.md) and [docs/](docs/) describe only what the inspector does today.

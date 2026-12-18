@@ -3,7 +3,7 @@
 beskar7-inspector is the ramdisk that the Beskar7 controller PXE-boots on a bare-metal host. It is one static Rust
 binary (`x86_64-unknown-linux-musl`) running as the initramfs `/init`. It probes hardware, reports to the
 controller, then writes the OS image to disk and reboots; in clean mode it wipes disks, in inspect mode it only reports.
-`README.md` has the layout and the full behavior of each mode.
+`docs/how-it-works.md` has the full behavior of each mode, `docs/development.md` the layout.
 
 ## Checks
 
@@ -24,7 +24,7 @@ beskar7 owns it. This repo implements one version of it and checks that with cop
   Never edit them by hand; copy them again from the tag.
 - `CONTRACT_VERSION` in `src/lib.rs` must equal `test/contract/VERSION`.
 - To adopt a new version, in one PR: set `CONTRACT_REF` to the new `contract/<version>` tag, copy every fixture from
-  that tag, bump `CONTRACT_VERSION`, update the version in `README.md` and `test/contract/README.md`, and make the
+  that tag, bump `CONTRACT_VERSION`, update the version in `docs/` and `test/contract/README.md`, and make the
   code and tests match. The beskar7 tag must exist first.
 - A new fixture file also goes into the file list of the `contract-sync` job in `.github/workflows/ci.yml`;
   the job only diffs the files it lists.
@@ -44,7 +44,7 @@ beskar7 owns it. This repo implements one version of it and checks that with cop
   `beskar7.target-digest`.
 - A new kernel module goes into `modules.list`; firmware it needs must be covered by `firmware-licenses/WHENCE`
   with its licence text in `firmware-licenses/` (`tests/firmware_licenses.rs` checks this).
-- Describe in the README only behavior that exists today.
+- Describe in `README.md` and `docs/` only behavior that exists today.
 
 ## Coding style
 

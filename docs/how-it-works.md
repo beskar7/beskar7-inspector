@@ -1,0 +1,109 @@
+# How it works
+
+Beskar7 renders a per-host iPXE script that boots this image with the `beskar7.*`
+parameters on the kernel cmdline. The inspector then runs two phases:
+
+1. **Enroll & inspect** (always): parse the cmdline, probe hardware from
+   firmware truth (SMBIOS/DMI via `/sys/firmware/dmi/tables`, plus `/sys` and
+   `/proc`), select a target disk, and `POST` the report to the controller over
+   verified TLS (success is `202 Accepted`). `--dry-run` stops here.
+2. **Provision** (when bootstrap data is ready): `GET` the CAPI bootstrap
+   user-data and the host's network data (if any; a `409` refusal fails the
+   host before the disk is touched), stream the digest-pinned whole-disk OS image (a Kairos or cloud raw image)
+   onto the selected disk while verifying its SHA-256, register a UEFI boot
+   entry for the image's ESP loader, inject a per-host cloud-config (carrying
+   the join secret), the provider-id and the network data into the image's
+   `COS_OEM` partition, and `reboot(2)` into
+   the provisioned OS.
+
+   With `beskar7.layout=generic` (v5, for Ubuntu, Debian or RHEL-like cloud
+   images) there is no `COS_OEM`. The inspector adds an 8 MiB partition at the
+   end of the disk, formats it vfat with the label `CIDATA`, and writes `user-data` (the bootstrap data, verbatim),
+   `meta-data` (`instance-id`, `provider-id` and `local-hostname` from
+   `beskar7.hostname`) and `network-config` (the network data, when there is
+   any) to it, which cloud-init's NoCloud datasource reads on first boot. The
+   space between the image and the drive stays free for `growpart`. On a GPT
+   image the backup GPT moves to the end of the disk first, and the drive gets
+   a basic data entry named `CIDATA`. On an MBR image the drive takes a free
+   primary slot with type `0x0e`; an MBR image with no free primary slot, or on
+   a disk larger than MBR can address (2^32 sectors, 2 TiB with 512-byte
+   sectors), fails the deploy, so use a GPT image on such disks. An image with
+   neither table fails the deploy. If a step after the drive was added fails,
+   the drive is zeroed and its table entry removed; when the drive could not be
+   unmounted, the entry is kept so a release wipe still finds and zeroes it.
+
+   The boot entry starts the removable-media loader for the inspector's
+   architecture, `\EFI\BOOT\BOOTX64.EFI` on x86_64 and `\EFI\BOOT\BOOTAA64.EFI`
+   on aarch64; an image whose ESP lacks it fails the deploy. An existing entry
+   that already starts that loader on that partition is reused; otherwise the
+   previous `beskar7` entry is overwritten, or a new one created. It goes in
+   `BootOrder` right after the network entries that lead it (counting only
+   entries the firmware boots on its own), or first when the boot order doesn't
+   start with network. A firmware that refuses the NVRAM write (boot order locked
+   in setup, NVRAM full) is logged and left to find the loader itself; legacy
+   BIOS boots and images without an ESP skip the step. Another disk carrying a
+   partition with the same GUID is logged, since the firmware may boot either.
+
+   Some AMI Aptio versions rebuild `BootOrder` at every POST and drop that
+   entry; with their built-in EFI Shell first, every boot ends in the Shell. For
+   that case, when the image has no `startup.nsh` of its own, the inspector also
+   writes a random per-deploy marker `\EFI\beskar7\<random>.id` and a
+   `startup.nsh` at the ESP root, both or neither. The script looks for the
+   marker on `FS0:` to `FS31:` and starts the loader there, or says no disk matched
+   and stops at the Shell prompt. An image's own `startup.nsh` (at the root, in
+   `\EFI\BOOT\` or in `\EFI\tools\`, where the Shell looks) is left in place, and
+   that is logged; one of ours from an earlier deploy (an image captured from a
+   provisioned disk) is recognised by its `# Written by beskar7-inspector`
+   comment and replaced. The fallback is optional: a full or read-only ESP skips
+   it with a warning; any other write error fails the deploy. Limit: the Shell
+   runs the *first* `startup.nsh` it finds, so one on an earlier mapping (BMC
+   virtual media, another disk) runs instead, and it only sees disks the
+   firmware connected before starting the Shell.
+
+**Clean mode** (`beskar7.mode=clean`, v4.4): when a released host has
+`spec.cleaning.mode: Metadata`, the controller boots the inspector in clean mode
+instead. It brings up the network, waits for the disk list to settle, and zeroes
+the first and last 8 MiB of every eligible disk (the same eligibility as target
+selection: physical, non-removable, writable, not backing the ramdisk) and of
+every partition on it. That removes the partition tables, the GPT backup, and
+filesystem/RAID/LVM signatures, so nothing old mounts, assembles or boots. This
+is **not** a secure erase: the data blocks in between, including the previous
+`COS_OEM` files and join secret, stay recoverable from the raw disk. After the
+wipe it lists the disks again. If every disk was wiped it `POST`s
+`/api/v1/cleaned` and powers off. If any disk failed, none was found, or a new
+eligible disk appeared, it `POST`s `/api/v1/clean-failed` and parks, and the
+controller holds the host until the operator acts. It never inspects, fetches
+bootstrap data or writes an image. The wipe only runs as PID 1; `--dry-run`
+lists what it would wipe and touches nothing.
+
+**Inspect mode** (`beskar7.mode=inspect`, since v4.5): to onboard a host before any
+claim, the controller boots the inspector with only the callback parameters. It
+brings up the network (DHCP), probes the hardware, picks the disk a claim without
+a pin would write (but never writes it), `POST`s the report and powers off. No
+eligible disk is not a failure. If the network doesn't come up or the report is
+not accepted, it also powers off. While the controller can't be reached it keeps
+retrying the report within `beskar7.timeout` (30 minutes by default). A boot
+whose cmdline can't be parsed parks, since the inspector can't tell it's an
+inspect boot. Two different `beskar7.mode` values on one cmdline are refused. It never
+calls any other endpoint, fetches an image, or touches a disk, the ESP or the UEFI
+boot entries.
+
+Every report (both modes) also carries the optional fields added in v4.5
+`contractVersion`, `systemUUID` (SMBIOS Type 1), `bootMACAddress` (the NIC the
+inspector brought up) and `targetDisk` (the selected disk). A value the inspector
+can't determine is left out.
+
+```
+power on → PXE → controller-rendered iPXE → inspector
+              Phase 1: probe → POST report (202)
+              Phase 2: GET bootstrap + network-data → write image (digest-verified)
+                       → UEFI boot entry for the ESP → inject COS_OEM config
+                         (generic: → CIDATA config drive instead)
+                       → reboot → target OS
+```
+
+The wire contract (endpoints, cmdline parameters, the report schema, the
+digest-pinning trust model, and the disk/`COS_OEM` behavior) is specified in
+[`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
+in the beskar7 repo (the **source of truth**). This repo implements contract
+**v5** (`CONTRACT_VERSION` in `src/lib.rs`).
