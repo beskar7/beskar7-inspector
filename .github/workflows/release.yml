@@ -18,12 +18,9 @@ on:
   push:
     tags:
       - 'v*'
+  # A manual run builds and verifies only. It never pushes an image or creates a
+  # release, from a branch or a tag: scripts/release-gate.sh enforces it.
   workflow_dispatch:
-    inputs:
-      dry_run:
-        description: 'Build and verify, but do not publish (no image push, no release)'
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -106,25 +103,31 @@ jobs:
       contents: write   # create the GitHub Release
       packages: write   # push the image to ghcr
       id-token: write   # keyless (OIDC) signing via cosign
+      checks: read      # the release gate reads CI Success on the tagged commit
+      actions: read     # ... and the CI run it came from
     env:
       CONTRACT_VERSION: ${{ needs.verify.outputs.contract_version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # every tag and branch, for the release gate
 
       - name: Install cosign
         uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
 
-      - name: Resolve release version
+      # Decides whether this run may publish, and whether it may move latest and the
+      # contract tag: only for a vX.Y.Z or vX.Y.Z-(rc|alpha|beta).N tag on a commit on
+      # main (or its release-X.Y branch) with a successful CI Success from the CI push
+      # run, not already released, and only the newest stable release moves latest.
+      - name: Release gate
         id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_REPOSITORY: beskar7/beskar7-inspector
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            version="${GITHUB_REF_NAME}"
-          else
-            version="0.0.0-dev+$(git rev-parse --short HEAD)"
-          fi
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "releasing $version (contract ${CONTRACT_VERSION})"
+          scripts/release-gate.sh
+          cat "$GITHUB_OUTPUT"
 
       # The initramfs /init is a static x86_64-musl binary; the artifact is
       # inherently single-arch, so a plain build (no buildx matrix) is correct.
@@ -142,6 +145,12 @@ jobs:
           docker cp "$cid:/initrd.img" dist/initrd.img
           docker cp "$cid:/kernel-version.txt" dist/kernel-version.txt
           docker cp "$cid:/kernel-source.txt" dist/kernel-source.txt
+          docker cp "$cid:/packages.tsv" dist/packages.tsv
+          # The licence texts exactly as the image and the initrd carry them.
+          mkdir -p notices
+          docker cp "$cid:/licenses/rust" notices/rust
+          docker cp "$cid:/licenses/rust-toolchain" notices/rust-toolchain
+          docker cp "$cid:/firmware-licenses" notices/firmware
           docker rm "$cid" > /dev/null
           printf '%s\n' "${CONTRACT_VERSION}" > dist/contract-version.txt
 
@@ -167,6 +176,10 @@ jobs:
             "linux-lts@${version}@${commit}"
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C licenses -cf - kernel \
             | gzip -n > dist/kernel-licenses.tar.gz
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C notices -cf - rust rust-toolchain \
+            | gzip -n > dist/rust-licenses.tar.gz
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C notices -cf - firmware \
+            | gzip -n > dist/firmware-licenses.tar.gz
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "source_tar=$source_tar" >> "$GITHUB_OUTPUT"
 
@@ -175,11 +188,12 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum vmlinuz initrd.img contract-version.txt kernel-source.txt kernel-licenses.tar.gz \
+            rust-licenses.tar.gz firmware-licenses.tar.gz packages.tsv \
             "${{ steps.kernel.outputs.source_tar }}" > sha256sums.txt
           echo "--- artifacts ---"; ls -lh; echo; cat sha256sums.txt
 
       - name: Log in to ghcr
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        if: ${{ steps.ver.outputs.publish == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -189,14 +203,22 @@ jobs:
       # Tagged by release version AND by contract version. The contract tag is
       # the one that makes the lockstep usable: an operator running a controller
       # that speaks v4.2 pulls `:contract-v4.2` and is correct by construction.
-      - name: Push image (version + contract + latest tags)
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+      # A prerelease, or a release older than the newest stable one, pushes only its own
+      # version tag, so latest and the contract tag never move to an rc or backwards.
+      # A maintenance release of an older contract line does not move that line's
+      # contract tag either; move it by hand if needed.
+      - name: Push image (version tag; contract + latest for the newest stable release)
+        if: ${{ steps.ver.outputs.publish == 'true' }}
+        env:
+          PUBLISH_LATEST: ${{ steps.ver.outputs.publish_latest }}
         run: |
           set -euo pipefail
           base="${REGISTRY}/${IMAGE_NAME}"
           base="$(echo "$base" | tr '[:upper:]' '[:lower:]')"
           digest=""
-          for tag in "${{ steps.ver.outputs.version }}" "contract-${CONTRACT_VERSION}" latest; do
+          tags=("${{ steps.ver.outputs.version }}")
+          if [ "$PUBLISH_LATEST" = "true" ]; then tags+=("contract-${CONTRACT_VERSION}" latest); fi
+          for tag in "${tags[@]}"; do
             docker tag beskar7-inspector:build "${base}:${tag}"
             # All tags point at the same image, so the digest is identical; take
             # it from the first push rather than trusting docker inspect ordering.
@@ -214,10 +236,10 @@ jobs:
       # Sign by DIGEST (tags are mutable; digests are not). Keyless OIDC — no key
       # to manage. Verify with:
       #   cosign verify ghcr.io/beskar7/beskar7-inspector:contract-v5 \
-      #     --certificate-identity-regexp '^https://github.com/beskar7/beskar7-inspector/\.github/workflows/release\.yml@refs/tags/.*$' \
+      #     --certificate-identity https://github.com/beskar7/beskar7-inspector/.github/workflows/release.yml@refs/tags/<tag> \
       #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - name: Sign image (keyless)
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        if: ${{ steps.ver.outputs.publish == 'true' }}
         run: |
           set -euo pipefail
           base="$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
@@ -227,7 +249,7 @@ jobs:
       # The image is distributed from this registry, so the kernel's source is offered
       # from it too.
       - name: Push and sign the kernel source image
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        if: ${{ steps.ver.outputs.publish == 'true' }}
         run: |
           set -euo pipefail
           base="$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
@@ -243,7 +265,7 @@ jobs:
       # These artifacts boot your hardware, so their integrity matters as much as
       # the image's. Signing sha256sums.txt covers every file it lists transitively.
       - name: Sign the checksum manifest (keyless)
-        if: ${{ github.event_name == 'push' || !inputs.dry_run }}
+        if: ${{ steps.ver.outputs.publish == 'true' }}
         run: |
           set -euo pipefail
           cosign sign-blob --yes \
@@ -297,19 +319,30 @@ jobs:
             echo "source is attached to this release as \`${{ steps.kernel.outputs.source_tar }}\` and published as the image"
             echo "\`${base}:${ver}-source\`. The license texts are in \`kernel-licenses.tar.gz\`."
             echo
+            echo "\`initrd.img\` also carries device firmware from Alpine's \`linux-firmware-*\` packages, redistributed"
+            echo "under its vendors' terms. Those licence texts are in \`firmware-licenses.tar.gz\`, and in the initrd at"
+            echo "\`/lib/firmware/LICENSES/\`."
+            echo
+            echo "\`/init\` statically links Rust crates, the Rust standard library, musl and LLVM libunwind. Their licence"
+            echo "texts are in \`rust-licenses.tar.gz\`, and in the initrd at \`/licenses/rust/\` and \`/licenses/rust-toolchain/\`."
+            echo
+            echo "\`packages.tsv\` lists every Alpine package the build installed, with its version, aports commit and checksum."
+            echo
             echo "### Verifying"
             echo
             echo "The image is signed (keyless/OIDC) and \`sha256sums.txt\` carries a cosign bundle:"
             echo
             echo '```bash'
-            echo "IDENTITY='^https://github.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yml@refs/tags/.*\$'"
+            echo "IDENTITY=https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/${ver}"
             echo "ISSUER=https://token.actions.githubusercontent.com"
             echo
             echo "cosign verify ${base}:${ver} \\"
-            echo "  --certificate-identity-regexp \"\$IDENTITY\" --certificate-oidc-issuer \"\$ISSUER\""
+            echo "  --certificate-identity \"\$IDENTITY\" --certificate-oidc-issuer \"\$ISSUER\" \\"
+            echo "  --certificate-github-workflow-trigger push"
             echo
             echo "cosign verify-blob --bundle sha256sums.txt.cosign.bundle \\"
-            echo "  --certificate-identity-regexp \"\$IDENTITY\" --certificate-oidc-issuer \"\$ISSUER\" sha256sums.txt"
+            echo "  --certificate-identity \"\$IDENTITY\" --certificate-oidc-issuer \"\$ISSUER\" \\"
+            echo "  --certificate-github-workflow-trigger push sha256sums.txt"
             echo '```'
             echo
             echo "### Checksums"
@@ -324,7 +357,7 @@ jobs:
       # and its final release both list every PR since the previous stable one.
       - name: Find the previous stable release
         id: prev
-        if: ${{ github.event_name == 'push' }}
+        if: ${{ steps.ver.outputs.publish == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -334,7 +367,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
-        if: ${{ github.event_name == 'push' }}
+        if: ${{ steps.ver.outputs.publish == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PREV_TAG: ${{ steps.prev.outputs.tag }}
@@ -342,7 +375,7 @@ jobs:
           set -euo pipefail
           ver="${{ steps.ver.outputs.version }}"
           prerelease=""
-          case "$ver" in *-*) prerelease="--prerelease";; esac
+          if [ "${{ steps.ver.outputs.prerelease }}" = "true" ]; then prerelease="--prerelease"; fi
           # Appends "What's Changed" with each PR's author, so the release lists its contributors.
           notes_start=()
           if [ -n "$PREV_TAG" ]; then notes_start=(--notes-start-tag "$PREV_TAG"); fi
@@ -350,10 +383,12 @@ jobs:
             --title "$ver (contract ${CONTRACT_VERSION})" \
             --notes-file release-notes.md \
             --generate-notes "${notes_start[@]}" \
+            --verify-tag --latest="${{ steps.ver.outputs.make_latest }}" \
             $prerelease \
             dist/vmlinuz dist/initrd.img dist/sha256sums.txt dist/contract-version.txt \
             dist/sha256sums.txt.cosign.bundle \
             dist/kernel-source.txt dist/kernel-licenses.tar.gz \
+            dist/rust-licenses.tar.gz dist/firmware-licenses.tar.gz dist/packages.tsv \
             "dist/${{ steps.kernel.outputs.source_tar }}"
 
       - name: Upload artifacts (dry-run / inspection)

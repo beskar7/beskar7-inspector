@@ -16,7 +16,8 @@ external tools — every probe and provisioning syscall is performed in-process.
 boot server serves, plus their checksums:
 
 ```bash
-REL=https://github.com/beskar7/beskar7-inspector/releases/latest/download
+TAG=v0.8.0   # the release you install
+REL=https://github.com/beskar7/beskar7-inspector/releases/download/$TAG
 curl -fsSLO $REL/vmlinuz
 curl -fsSLO $REL/initrd.img
 curl -fsSLO $REL/sha256sums.txt
@@ -24,19 +25,23 @@ sha256sum -c sha256sums.txt --ignore-missing
 ```
 
 These artifacts boot your hardware, so verify them before serving. Releases are
-signed with [cosign](https://docs.sigstore.dev/) keyless signing (no long-lived key).
-Releases up to v0.5.0 were signed from the old `projectbeskar` org, so the identity
-below accepts both orgs:
+signed with [cosign](https://docs.sigstore.dev/) keyless signing (no long-lived key),
+bound to the release workflow run of that tag. Verify against the exact tag you
+install, and that the run was started by the tag push:
 
 ```bash
-IDENTITY='^https://github\.com/(projectbeskar|beskar7)/beskar7-inspector/\.github/workflows/release\.yml@refs/tags/.*$'
+IDENTITY=https://github.com/beskar7/beskar7-inspector/.github/workflows/release.yml@refs/tags/$TAG
 ISSUER=https://token.actions.githubusercontent.com
 
 curl -fsSLO $REL/sha256sums.txt.cosign.bundle
 cosign verify-blob --bundle sha256sums.txt.cosign.bundle \
-  --certificate-identity-regexp "$IDENTITY" --certificate-oidc-issuer "$ISSUER" \
+  --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" \
+  --certificate-github-workflow-trigger push \
   sha256sums.txt
 ```
+
+Releases up to v0.5.0 were built in the old `projectbeskar` org: for those, use
+`IDENTITY=https://github.com/projectbeskar/beskar7-inspector/.github/workflows/release.yml@refs/tags/$TAG`.
 
 A failed verification means the artifacts were not produced by this project's
 release workflow — do not boot them.
@@ -243,10 +248,13 @@ Drivers that need device firmware get it from the image. At build time, every
 firmware file the shipped modules declare is copied into `/lib/firmware`, where
 the kernel loads it directly.
 
-So far the image has been boot-tested only on QEMU's emulated NVMe, AHCI, PIIX
-and PVSCSI controllers and its igb, e1000e, e1000, vmxnet3 and virtio NICs. The
-other drivers are the kernel's upstream drivers and have not been tested on real
-hardware by this project.
+The image has been boot-tested on QEMU's emulated NVMe, AHCI, PIIX and PVSCSI
+controllers and its igb, e1000e, e1000, vmxnet3 and virtio NICs. On physical
+hardware only `i40e` (Intel X710) and NVMe have run, on the server in Beskar7's
+[tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list, with
+inspector v0.7.0. The other drivers are the kernel's upstream drivers and have
+not been tested on physical hardware by this project, nor has firmware loading
+on a real card.
 
 **If your NIC or storage controller is missing,** the console shows
 `no network interface found` or `no eligible target disk found`. Please
@@ -269,6 +277,10 @@ binaries:
 `kernel-source.txt` names the exact package and the Alpine commit it was built from. The
 license texts are in [`licenses/kernel/`](licenses/kernel/), and ship in the image and in
 `initrd.img` at `/licenses/kernel/` and in the release asset `kernel-licenses.tar.gz`.
+
+The modules carry Alpine's module signatures, made with the signing key of Alpine's
+kernel build. This project does not hold that key, and the published source does not
+contain it, so a module rebuilt from that source is not signed with it.
 
 Releases up to v0.5.1 have the same source attached to their release pages. Their images
 also contain an Alpine userland, whose source is attached as
@@ -293,6 +305,36 @@ copied:
 
 The image build fails if it would ship a firmware file that those `WHENCE`
 entries do not cover.
+
+### Package versions
+
+The base images are pinned by digest, but the build installs the kernel, the
+firmware and the build tools with `apk add` from the live Alpine repositories.
+Each build records what it installed in `packages.tsv`: every package of both
+build stages with its version, its aports commit and the apk checksum that pins
+its contents. It ships in `initrd.img` at `/licenses/packages.tsv`, in the
+image at `/packages.tsv` and as a release asset. This identifies the inputs of a build; it does not make
+the build bit-for-bit reproducible.
+
+### Rust licensing
+
+`/init` is a static binary. It links the Rust crates in `Cargo.lock` that the
+build for `x86_64-unknown-linux-musl` uses, and parts of the Rust toolchain: the
+standard library, musl libc, LLVM libunwind and LLVM compiler-rt start files. All
+are under permissive licences. Their texts ship in `initrd.img` and the image:
+
+- `/licenses/rust/`: each linked crate's licence and notice files, collected at
+  build time by [`scripts/rust-licenses.sh`](scripts/rust-licenses.sh), with an
+  index in `CRATES.tsv`. The build fails if a linked crate ships no licence file;
+  the same check runs in CI on every pull request.
+- `/licenses/rust-toolchain/`: the toolchain's texts, described in
+  [`licenses/rust-toolchain/README.md`](licenses/rust-toolchain/README.md).
+
+Each release also attaches them as `rust-licenses.tar.gz`, and the firmware
+licence texts as `firmware-licenses.tar.gz`.
+
+The inspector's own licence is at `/licenses/beskar7-inspector/LICENSE` in
+`initrd.img`, and at `/LICENSE` in the image.
 
 ## Security posture
 
@@ -333,14 +375,19 @@ firmware they declare, and the mountpoints it needs), and
 takes the kernel from Alpine's `linux-lts`. An operator serves these two files to
 the boot infrastructure the controller's iPXE script points at.
 
-> **Status:** the inspector is feature-complete against contract v5 (incl. the
-> provisioning-complete and provision-failed callbacks, clean mode, inspect mode
-> and the `Generic` config drive) and fully unit- and
-> contract-tested. `make test-vm` smoke-boots the image in QEMU (Phase 1 only —
-> without a live callback the run stops after cmdline parsing).
-> End-to-end boot (PXE → inspect → provision
-> → reboot) is validated as part of Beskar7's integration/e2e work, not in this
-> repo's CI (which runs fmt, clippy, and tests).
+> **Status:** the inspector implements contract v5 (the provisioning-complete
+> and provision-failed callbacks, clean mode, inspect mode and the `Generic`
+> config drive). This repository's CI runs `cargo fmt --check`, `cargo clippy
+> -D warnings`, `cargo test --all-targets` (unit and contract-fixture tests), a
+> build on the minimum supported Rust version, and a byte-for-byte check of the
+> vendored contract fixtures against Beskar7's `contract/v5` tag. No CI job
+> boots the image, here or in Beskar7: Beskar7's end-to-end jobs use a
+> simulator, `cmd/mock-inspector`, instead. `make test-vm` boots the image in
+> QEMU by hand and stops after cmdline parsing, without a live controller. Full
+> runs (PXE, inspect, write, reboot) are done by hand, in the maintainers' VM lab
+> and on the server in Beskar7's
+> [tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list,
+> last with inspector v0.7.0.
 
 ## Layout
 
@@ -367,7 +414,9 @@ tests/contract.rs   golden-fixture report round-trip (shared with beskar7)
 modules.list        the curated kernel modules the image ships
 firmware-licenses/  licence texts + WHENCE mapping for the shipped firmware
 licenses/kernel/    the kernel's license texts and where its source is published
-scripts/            collects the kernel source each release publishes
+licenses/rust-toolchain/  licence texts of the Rust toolchain parts linked into /init
+scripts/            collects the kernel source each release publishes, and the
+                    licence texts of the crates linked into /init
 ```
 
 ## Contributing
@@ -384,5 +433,6 @@ Copyright 2026 The Beskar7 Authors.
 
 The inspector is licensed under the [Apache License, Version 2.0](LICENSE). The boot
 artifacts also carry third-party components under their own licenses: the Linux kernel
-and its modules (see [Kernel licensing](#kernel-licensing)), and the firmware described
-in [Firmware licensing](#firmware-licensing).
+and its modules (see [Kernel licensing](#kernel-licensing)), the firmware described in
+[Firmware licensing](#firmware-licensing), and the Rust crates and toolchain parts
+linked into `/init` (see [Rust licensing](#rust-licensing)).

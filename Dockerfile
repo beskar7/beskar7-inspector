@@ -3,7 +3,8 @@
 # Build beskar7-inspector as a self-contained initramfs: one static
 # x86_64-musl binary used directly as /init, the curated kernel modules under
 # /lib/modules/<kver>/ and the firmware they request (with its licence texts)
-# under /lib/firmware/, the kernel's license texts under /licenses/kernel/, plus the
+# under /lib/firmware/, the licence texts of the kernel, of the Rust code linked
+# into /init and of the inspector itself under /licenses/, plus the
 # empty mountpoints it needs and a console device node. No shell, no busybox, no
 # external tools — the binary probes hardware and
 # performs every provisioning syscall natively. The output is
@@ -23,6 +24,25 @@ WORKDIR /src
 COPY . .
 RUN cargo build --release --target x86_64-unknown-linux-musl \
  && strip target/x86_64-unknown-linux-musl/release/beskar7-inspector
+# Licence texts of everything linked into /init: every crate (scripts/rust-licenses.sh
+# FAILS THE BUILD if one ships none), and the standard library, musl and LLVM parts
+# rustc links in (licenses/rust-toolchain/README.md). A rustc other than the one those
+# texts belong to also fails the build.
+RUN set -eu; \
+    want=$(cat licenses/rust-toolchain/RUST_VERSION); \
+    case "$(rustc -V)" in "rustc $want."*) ;; \
+        *) echo "ERROR: $(rustc -V) is not the Rust version licenses/rust-toolchain/ describes ($want)" >&2; exit 1 ;; \
+    esac; \
+    sh scripts/rust-licenses.sh /licenses/rust licenses/rust-overrides; \
+    mkdir -p /licenses/rust-toolchain; \
+    cp licenses/rust-toolchain/README.md licenses/rust-toolchain/musl-COPYRIGHT \
+       licenses/rust-toolchain/libunwind-LICENSE.TXT licenses/rust-toolchain/compiler-rt-LICENSE.TXT \
+       /licenses/rust-toolchain/; \
+    doc="$(rustc --print sysroot)/share/doc/rust"; \
+    cp "$doc/COPYRIGHT-library.html" /licenses/rust-toolchain/; \
+    cp -R "$doc/licenses" /licenses/rust-toolchain/spdx
+# The exact Alpine packages this stage resolved (see packages.tsv below).
+RUN awk -v stage=build -f scripts/apk-packages.awk /lib/apk/db/installed > /build-packages.tsv
 
 # ---- Stage 2: assemble the initramfs and take the kernel ------------------
 # kmod + zstd are build-time only (they resolve module deps and decompress the
@@ -46,6 +66,10 @@ COPY --from=build /src/target/x86_64-unknown-linux-musl/release/beskar7-inspecto
 COPY modules.list /tmp/modules.list
 COPY firmware-licenses /tmp/firmware-licenses
 COPY licenses/kernel /tmp/kernel-licenses
+COPY --from=build /licenses/ /tmp/rust-licenses/
+COPY --from=build /build-packages.tsv /tmp/build-packages.tsv
+COPY LICENSE /tmp/inspector-LICENSE
+COPY scripts/apk-packages.awk /tmp/apk-packages.awk
 # Only the mountpoints the init mounts itself, plus a console node for its
 # pre-mount stderr (the kernel wires init's stdio to /dev/console if it exists)
 # and /dev/null. devtmpfs (mounted by the init) supplies the rest.
@@ -199,6 +223,19 @@ RUN set -eu; \
     cp -R /tmp/kernel-licenses /irfs/licenses/kernel; \
     cp /kernel-source.txt /irfs/licenses/kernel/kernel-source.txt; \
     cat /kernel-source.txt
+# The Rust licence texts from the build stage, and the inspector's own licence.
+RUN cp -R /tmp/rust-licenses/. /irfs/licenses/ \
+ && mkdir -p /irfs/licenses/beskar7-inspector \
+ && cp /tmp/inspector-LICENSE /irfs/licenses/beskar7-inspector/LICENSE
+# The base images are pinned, but `apk add` resolves against the live repositories.
+# packages.tsv records every package both stages actually installed: version, aports
+# commit and the apk checksum that pins its contents, the kernel and firmware included.
+RUN set -eu; \
+    awk -v stage=assemble -f /tmp/apk-packages.awk /lib/apk/db/installed > /tmp/assemble-packages.tsv; \
+    { printf '#stage\tpackage\tversion\tarch\torigin\taports_commit\tapk_checksum\tlicense\n'; \
+      cat /tmp/build-packages.tsv /tmp/assemble-packages.tsv; } > /packages.tsv; \
+    cp /packages.tsv /irfs/licenses/packages.tsv; \
+    awk -F'\t' '$2 ~ /^linux-(lts|firmware-)/' /packages.tsv
 RUN find . | cpio --quiet -H newc -o | gzip -9 > /initrd.img \
  && cp /boot/vmlinuz-lts /vmlinuz \
  && ls /lib/modules | head -1 > /kernel-version.txt
@@ -221,6 +258,13 @@ COPY licenses/kernel /licenses/kernel
 COPY --from=assemble /irfs/lib/firmware/LICENSES/ /firmware-licenses/
 # The inspector's own license, so a mirror of this image redistributes it too.
 COPY LICENSE /LICENSE
+# The licence texts of the Rust code linked into /init (also in initrd.img, at
+# /licenses/rust/ and /licenses/rust-toolchain/).
+COPY --from=assemble /irfs/licenses/rust /licenses/rust
+COPY --from=assemble /irfs/licenses/rust-toolchain /licenses/rust-toolchain
+# The exact Alpine packages both build stages installed (also in initrd.img, at
+# /licenses/packages.tsv).
+COPY --from=assemble /packages.tsv /packages.tsv
 LABEL org.opencontainers.image.title="beskar7-inspector" \
       org.opencontainers.image.description="Carrier image for the Beskar7 hardware-inspection initramfs (vmlinuz + initrd.img)" \
       org.opencontainers.image.source="https://github.com/beskar7/beskar7-inspector"
