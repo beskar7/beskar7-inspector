@@ -63,6 +63,8 @@
 //! on a full-length digest match, bounded by `min(build max, disk capacity)`. On
 //! any mismatch/short-read/size-breach the caller MUST NOT proceed to
 //! mount/inject/reboot; the unbootable disk is recovered on the next attempt.
+//! An `oci://` image (v5.2 §8.3) is bounded by the disk capacity alone and its
+//! chunks are verified one by one ([`crate::oci`]).
 //!
 //! ## Mount lifetime & failure cleanup (§9.1 5.4–5.5, finding H2)
 //! [`prepare_esp`] and [`inject_oem_config`] share one mount lifecycle
@@ -103,6 +105,8 @@ use crate::config_drive::{
 use crate::esp::EspPartition;
 use crate::image::{ImageError, ImageFetcher, Sha256Digest};
 use crate::logger::{TARGET_DEPLOY, TARGET_IMAGE};
+use crate::oci::reference::{OciReference, OCI_SCHEME};
+use crate::oci::OciImage;
 use crate::oem::OemPartition;
 use crate::target_disk::TargetDisk;
 
@@ -421,7 +425,11 @@ pub enum DeployError {
 /// Stream `image_url` onto `target`, verifying it against `target_digest`, and
 /// flush it to stable storage (contract §9.1 steps 5.1–5.2). `build_max_bytes` is
 /// the §8.1 build-default ceiling; the effective cap is the smaller of it and the
-/// disk's capacity. Returns the number of bytes written on a verified match.
+/// disk's capacity. Returns the size of the written image on a verified match.
+///
+/// For an `oci://` image (v5.2 §8.3) `target_digest` is the manifest digest and
+/// `build_max_bytes` does not apply. The device is opened only after the manifest
+/// and config passed their checks.
 ///
 /// On a verified-matching digest this leaves the whole-disk image on the device,
 /// flushed; the caller may then proceed to step 5.3 (re-read partitions, mount
@@ -435,7 +443,23 @@ pub fn write_image(
     build_max_bytes: u64,
 ) -> Result<u64, DeployError> {
     let digest = Sha256Digest::parse(target_digest)?;
+    if image_url.starts_with(OCI_SCHEME) {
+        let reference = OciReference::parse(image_url)?;
+        let mut image = OciImage::resolve(&reference, &digest, target.size_bytes)?;
+        return write_target(target, |file| image.write_to(file));
+    }
     let cap = effective_max_bytes(build_max_bytes, target.size_bytes);
+    write_target(target, |file| {
+        ImageFetcher::new().fetch_to(image_url, &digest, cap, file)
+    })
+}
+
+/// Open `target` exclusively, verify it is the selected device, run `write` on it and
+/// flush it to stable storage.
+fn write_target(
+    target: &TargetDisk,
+    write: impl FnOnce(&mut File) -> Result<u64, ImageError>,
+) -> Result<u64, DeployError> {
     let path = target.dev_path();
 
     // O_EXCL on a block device is the kernel's *exclusive* open: it fails with
@@ -454,8 +478,7 @@ pub fn write_image(
     verify_node_identity(&file, &path, &target.dev_number)?;
 
     log::info!(target: TARGET_IMAGE, "writing to {path}");
-    let fetcher = ImageFetcher::new();
-    let written = fetcher.fetch_to(image_url, &digest, cap, &mut file)?;
+    let written = write(&mut file)?;
     log::info!(target: TARGET_IMAGE, "flushing {path}");
     file.sync_all().map_err(DeployError::Sync)?;
     log::info!(target: TARGET_IMAGE, "{path} synced");
@@ -1549,6 +1572,21 @@ mod tests {
         let err = write_image(&target, "http://example/img.raw", "not-a-digest", 1024).unwrap_err();
         assert!(
             matches!(err, DeployError::Image(ImageError::InvalidDigestFormat)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_oci_reference_is_rejected_before_opening_anything() {
+        let target = TargetDisk {
+            kname: "does-not-exist-zzz".into(),
+            size_bytes: 1024,
+            dev_number: "8:0".into(),
+        };
+        let digest = Sha256Digest::of(b"manifest").to_string();
+        let err = write_image(&target, "oci://r.example/Bad", &digest, 1024).unwrap_err();
+        assert!(
+            matches!(err, DeployError::Image(ImageError::InvalidReference)),
             "got {err:?}"
         );
     }

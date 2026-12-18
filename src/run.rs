@@ -837,6 +837,10 @@ fn deploy_error_reason(e: &DeployError) -> &'static str {
         DeployError::Image(ImageError::InvalidDigestFormat) => "invalid image digest",
         DeployError::Image(ImageError::UnsupportedScheme) => "unsupported image URL scheme",
         DeployError::Image(ImageError::TooLarge { .. }) => "image too large",
+        DeployError::Image(ImageError::InvalidReference) => "invalid OCI image reference",
+        DeployError::Image(ImageError::UnsupportedImage(_)) => "unsupported OCI image",
+        DeployError::Image(ImageError::RegistryAuth) => "image registry refused anonymous pull",
+        DeployError::Image(ImageError::BlobSize { .. }) => "image blob size mismatch",
         DeployError::Image(
             ImageError::Http(_) | ImageError::Transport(_) | ImageError::Read(_),
         ) => "image fetch failed",
@@ -1228,6 +1232,26 @@ mod tests {
             deploy_error_reason(&DeployError::Image(ImageError::Http(500))),
             "image fetch failed"
         );
+        for (error, reason) in [
+            (ImageError::InvalidReference, "invalid OCI image reference"),
+            (
+                ImageError::UnsupportedImage("chunks overlap"),
+                "unsupported OCI image",
+            ),
+            (
+                ImageError::RegistryAuth,
+                "image registry refused anonymous pull",
+            ),
+            (
+                ImageError::BlobSize {
+                    expected: 2,
+                    got: 1,
+                },
+                "image blob size mismatch",
+            ),
+        ] {
+            assert_eq!(deploy_error_reason(&DeployError::Image(error)), reason);
+        }
         // The whole-disk write (image write to the sink, or the flush).
         assert_eq!(
             deploy_error_reason(&DeployError::Sync(std::io::Error::other("x"))),
