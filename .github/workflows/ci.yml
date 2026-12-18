@@ -40,6 +40,9 @@ jobs:
       - name: Test (unit + contract)
         run: cargo test --all-targets --verbose
 
+      - name: Test the release gate
+        run: scripts/release-gate-test.sh
+
       # The image build runs the same script; here a crate without a licence text fails the pull request.
       - name: Licence texts of the crates linked into /init
         run: |
