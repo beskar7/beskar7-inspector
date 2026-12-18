@@ -243,10 +243,13 @@ Drivers that need device firmware get it from the image. At build time, every
 firmware file the shipped modules declare is copied into `/lib/firmware`, where
 the kernel loads it directly.
 
-So far the image has been boot-tested only on QEMU's emulated NVMe, AHCI, PIIX
-and PVSCSI controllers and its igb, e1000e, e1000, vmxnet3 and virtio NICs. The
-other drivers are the kernel's upstream drivers and have not been tested on real
-hardware by this project.
+The image has been boot-tested on QEMU's emulated NVMe, AHCI, PIIX and PVSCSI
+controllers and its igb, e1000e, e1000, vmxnet3 and virtio NICs. On physical
+hardware only `i40e` (Intel X710) and NVMe have run, on the server in Beskar7's
+[tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list, with
+inspector v0.7.0. The other drivers are the kernel's upstream drivers and have
+not been tested on physical hardware by this project, nor has firmware loading
+on a real card.
 
 **If your NIC or storage controller is missing,** the console shows
 `no network interface found` or `no eligible target disk found`. Please
@@ -333,14 +336,19 @@ firmware they declare, and the mountpoints it needs), and
 takes the kernel from Alpine's `linux-lts`. An operator serves these two files to
 the boot infrastructure the controller's iPXE script points at.
 
-> **Status:** the inspector is feature-complete against contract v5 (incl. the
-> provisioning-complete and provision-failed callbacks, clean mode, inspect mode
-> and the `Generic` config drive) and fully unit- and
-> contract-tested. `make test-vm` smoke-boots the image in QEMU (Phase 1 only —
-> without a live callback the run stops after cmdline parsing).
-> End-to-end boot (PXE → inspect → provision
-> → reboot) is validated as part of Beskar7's integration/e2e work, not in this
-> repo's CI (which runs fmt, clippy, and tests).
+> **Status:** the inspector implements contract v5 (the provisioning-complete
+> and provision-failed callbacks, clean mode, inspect mode and the `Generic`
+> config drive). This repository's CI runs `cargo fmt --check`, `cargo clippy
+> -D warnings`, `cargo test --all-targets` (unit and contract-fixture tests), a
+> build on the minimum supported Rust version, and a byte-for-byte check of the
+> vendored contract fixtures against Beskar7's `contract/v5` tag. No CI job
+> boots the image, here or in Beskar7: Beskar7's end-to-end jobs use a
+> simulator, `cmd/mock-inspector`, instead. `make test-vm` boots the image in
+> QEMU by hand and stops after cmdline parsing, without a live controller. Full
+> runs (PXE, inspect, write, reboot) are done by hand, in the maintainers' VM lab
+> and on the server in Beskar7's
+> [tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list,
+> last with inspector v0.7.0.
 
 ## Layout
 
