@@ -1,6 +1,6 @@
 {
   "manufacturer": "Dell Inc.",
-  "model": "PowerEdge R650",
+  "model": "PowerEdge R750xa",
   "serialNumber": "ABCD123",
   "cpus": [
     {
@@ -56,12 +56,30 @@
       "driver": "ixgbe",
       "speed": "10Gbps",
       "ipAddresses": ["192.0.2.11"]
+    },
+    {
+      "name": "ens6f0np0",
+      "macAddress": "aa:bb:cc:dd:ee:03",
+      "driver": "mlx5_core",
+      "speed": "100Gbps",
+      "ipAddresses": ["192.0.2.12"]
     }
   ],
   "bootModeDetected": "UEFI",
   "firmwareVersion": "2.10.2",
-  "contractVersion": "v4.5",
+  "contractVersion": "v5.1",
   "systemUUID": "4c4c4544-0042-3510-8051-b4c04f565431",
   "bootMACAddress": "aa:bb:cc:dd:ee:01",
-  "targetDisk": "/dev/nvme0n1"
+  "targetDisk": "/dev/nvme0n1",
+  "pciDevices": [
+    { "address": "0000:16:02.0", "vendorID": "8086", "deviceID": "347a", "classCode": "060400", "numaNode": 0 },
+    { "address": "0000:17:00.0", "vendorID": "10de", "deviceID": "2331", "classCode": "030200", "numaNode": 0 },
+    { "address": "0000:31:00.0", "vendorID": "144d", "deviceID": "a824", "classCode": "010802", "numaNode": 0 },
+    { "address": "0000:32:00.0", "vendorID": "144d", "deviceID": "a824", "classCode": "010802", "numaNode": 0 },
+    { "address": "0000:4b:00.0", "vendorID": "8086", "deviceID": "1563", "classCode": "020000", "numaNode": 0 },
+    { "address": "0000:4b:00.1", "vendorID": "8086", "deviceID": "1563", "classCode": "020000", "numaNode": 0 },
+    { "address": "0000:97:02.0", "vendorID": "8086", "deviceID": "347a", "classCode": "060400", "numaNode": 1 },
+    { "address": "0000:98:00.0", "vendorID": "10de", "deviceID": "2331", "classCode": "030200", "numaNode": 1 },
+    { "address": "0000:ca:00.0", "vendorID": "15b3", "deviceID": "101d", "classCode": "020000", "numaNode": 1 }
+  ]
 }

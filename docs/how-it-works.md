@@ -16,6 +16,17 @@ parameters on the kernel cmdline. The inspector then runs two phases:
    `COS_OEM` partition, and `reboot(2)` into
    the provisioned OS.
 
+   With `beskar7.handoff=power-off` (v5.2, on every claim boot from a v5.2
+   controller) the inspector does not reboot. After the `2xx` on
+   `/provisioned` it sets `BootNext` to the disk's boot entry and powers the
+   host off. The controller then waits for any pre-boot hook and powers the host
+   on, and the firmware boots the disk once even if PXE comes first in
+   `BootOrder`. If `BootNext` can't be written (no boot entry, legacy BIOS boot,
+   NVRAM refused), the inspector logs it and still powers off. If the power-off
+   fails, the inspector parks and the controller forces the host off. The
+   inspector refuses any other `beskar7.handoff` value before it calls an
+   endpoint or touches a disk. Clean and inspect boots ignore the parameter.
+
    With `beskar7.layout=generic` (v5, for Ubuntu, Debian or RHEL-like cloud
    images) there is no `COS_OEM`. The inspector adds an 8 MiB partition at the
    end of the disk, formats it vfat with the label `CIDATA`, and writes `user-data` (the bootstrap data, verbatim),
@@ -93,6 +104,14 @@ Every report (both modes) also carries the optional fields added in v4.5
 inspector brought up) and `targetDisk` (the selected disk). A value the inspector
 can't determine is left out.
 
+Since v5.1 every report also has `pciDevices`: every PCI function under
+`/sys/bus/pci/devices`, bridges and virtual functions included, sorted by
+address, with its vendor, device and class IDs and its NUMA node (`-1` when the
+kernel doesn't know it). The probe reads only the `vendor`, `device`, `class`
+and `numa_node` files. The list is complete or `[]`: a function removed during
+the scan is skipped, and any other read error, or a value that isn't the
+expected hex, sends `[]` and logs why.
+
 ```
 power on → PXE → controller-rendered iPXE → inspector
               Phase 1: probe → POST report (202)
@@ -100,10 +119,12 @@ power on → PXE → controller-rendered iPXE → inspector
                        → UEFI boot entry for the ESP → inject COS_OEM config
                          (generic: → CIDATA config drive instead)
                        → reboot → target OS
+                         (handoff=power-off: → BootNext → power off,
+                          the controller powers on → target OS)
 ```
 
 The wire contract (endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior) is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v5** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v5.2** (`CONTRACT_VERSION` in `src/lib.rs`).

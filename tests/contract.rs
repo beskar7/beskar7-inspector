@@ -7,7 +7,7 @@
 //! breaks one of the two suites, forcing a coordinated contract bump.
 //! See `docs/inspector-contract.md` §10.
 
-use beskar7_inspector::cmdline::{BootMode, BootParams, ImageLayout};
+use beskar7_inspector::cmdline::{BootMode, BootParams, Handoff, ImageLayout};
 use beskar7_inspector::config_drive::{
     self, BASIC_DATA_TYPE_GUID, CONFIG_DRIVE_ALIGN_BYTES, CONFIG_DRIVE_LABEL,
     CONFIG_DRIVE_MIN_BYTES, MBR_FAT16_LBA_TYPE, META_DATA_FILENAME, NETWORK_CONFIG_FILENAME,
@@ -53,8 +53,14 @@ const GOLDEN_TOTAL_CPU_CORES: u32 = 64;
 const GOLDEN_NUM_DIMMS: usize = 4;
 const GOLDEN_NUM_DISKS: usize = 2;
 const GOLDEN_TOTAL_DISK_GB: u64 = 1920;
-const GOLDEN_NUM_NICS: usize = 2;
+const GOLDEN_NUM_NICS: usize = 3;
 const GOLDEN_FIRST_NIC_NUM_IPS: usize = 2;
+const GOLDEN_NUM_PCI_DEVICES: usize = 9;
+const GOLDEN_NUM_PCI_BRIDGES: usize = 2;
+const GOLDEN_NUM_PCI_GPUS: usize = 2;
+const PCI_CLASS_BRIDGE: &str = "06";
+const PCI_CLASS_3D_CONTROLLER: &str = "0302";
+const PCI_VENDOR_NVIDIA: &str = "10de";
 
 const ACCEPTED_MEMORY_SUFFIXES: [&str; 6] = ["GiB", "MiB", "TiB", "GB", "MB", "TB"];
 
@@ -73,7 +79,7 @@ fn golden_fixture_decodes_strictly() {
 #[test]
 fn golden_fixture_carries_the_v4_5_fields() {
     let report: InspectionReport = serde_json::from_str(GOLDEN).expect("decode golden");
-    assert_eq!(report.contract_version.as_deref(), Some("v4.5"));
+    assert_eq!(report.contract_version.as_deref(), Some("v5.1"));
     assert_eq!(
         report.system_uuid.as_deref(),
         Some("4c4c4544-0042-3510-8051-b4c04f565431")
@@ -83,6 +89,39 @@ fn golden_fixture_carries_the_v4_5_fields() {
     assert!(report.nics.iter().any(|n| n.mac_address == boot_mac));
     let target = report.target_disk.as_deref().expect("targetDisk");
     assert!(report.disks.iter().any(|d| d.name == target));
+}
+
+/// The v5.1 `pciDevices` list decodes, sorted by address, in the §6.1 forms.
+#[test]
+fn golden_fixture_carries_the_v5_1_pci_devices() {
+    let report: InspectionReport = serde_json::from_str(GOLDEN).expect("decode golden");
+    let pci = &report.pci_devices;
+    assert_eq!(pci.len(), GOLDEN_NUM_PCI_DEVICES);
+    assert!(pci.windows(2).all(|w| w[0].address < w[1].address));
+
+    let hex = |v: &str, n: usize| {
+        v.len() == n
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    for d in pci {
+        assert!(hex(&d.vendor_id, 4) && hex(&d.device_id, 4), "{d:?}");
+        assert!(hex(&d.class_code, 6), "{d:?}");
+        assert!(d.numa_node >= -1, "{d:?}");
+    }
+
+    let bridges = pci
+        .iter()
+        .filter(|d| d.class_code.starts_with(PCI_CLASS_BRIDGE))
+        .count();
+    assert_eq!(bridges, GOLDEN_NUM_PCI_BRIDGES);
+    let gpus = pci
+        .iter()
+        .filter(|d| {
+            d.vendor_id == PCI_VENDOR_NVIDIA && d.class_code.starts_with(PCI_CLASS_3D_CONTROLLER)
+        })
+        .count();
+    assert_eq!(gpus, GOLDEN_NUM_PCI_GPUS);
 }
 
 /// A report without the v4.5 fields serializes to the v4.4 shape (what an older
@@ -241,6 +280,23 @@ fn golden_generic_boot_cmdline_parses_as_the_generic_layout() {
         }
     );
     assert_eq!(params.provider_id, "b7://contract-test/host-01");
+}
+
+/// Both claim renders carry the v5.2 power-off handoff; the inspect render has none (§5).
+#[test]
+fn golden_claim_boot_cmdlines_carry_the_power_off_handoff() {
+    for (name, script, want) in [
+        ("boot", GOLDEN_BOOT_CMDLINE, Handoff::PowerOff),
+        ("generic", GOLDEN_GENERIC_BOOT_CMDLINE, Handoff::PowerOff),
+        ("inspect", GOLDEN_INSPECT_BOOT_CMDLINE, Handoff::Reboot),
+    ] {
+        let kernel_line = script
+            .lines()
+            .find(|l| l.trim_start().starts_with("kernel "))
+            .expect("golden boot script has a kernel line");
+        let params = BootParams::parse(kernel_line).expect("golden kernel cmdline parses");
+        assert_eq!(params.handoff, want, "{name}");
+    }
 }
 
 /// The Kairos render still parses to the `COS_OEM` layout (§5: absent means `kairos`).

@@ -16,6 +16,7 @@
 //!     struct field the fixture does not carry surfaces as a JSON key the golden
 //!     value lacks (reverse-drift catch). Only the optional v4.5 fields skip a
 //!     `None`, because §6.1 says an unknown value is omitted, never sent empty.
+//!     The v5.1 `pciDevices` list is always sent, `[]` when unknown.
 //!   * `deny_unknown_fields`: a fixture field the structs do not model fails to
 //!     decode with a clear error (forward-drift catch). The inspector is the
 //!     report *producer* and never decodes reports in production, so strict
@@ -61,6 +62,8 @@ pub struct InspectionReport {
     /// v4.5, optional: the §9.1 step 2 disk, one of `disks[].name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_disk: Option<String>,
+    /// v5.1, always sent: every PCI function, sorted by address; `[]` when none or unreadable.
+    pub pci_devices: Vec<PciDevice>,
 }
 
 impl InspectionReport {
@@ -143,6 +146,26 @@ pub struct Nic {
     pub ip_addresses: Vec<String>,
 }
 
+/// One entry per PCI function under `/sys/bus/pci/devices` (v5.1 §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PciDevice {
+    /// The sysfs directory name, `domain:bus:device.function`.
+    pub address: String,
+    /// 4 lower-case hex digits, no `0x`.
+    #[serde(rename = "vendorID")]
+    pub vendor_id: String,
+    /// 4 lower-case hex digits, no `0x`.
+    #[serde(rename = "deviceID")]
+    pub device_id: String,
+    /// 6 lower-case hex digits, no `0x`: class, subclass and programming interface.
+    #[serde(rename = "classCode")]
+    pub class_code: String,
+    /// The NUMA node, `-1` when unknown.
+    #[serde(rename = "numaNode")]
+    pub numa_node: i32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +197,7 @@ mod tests {
             system_uuid: None,
             boot_mac_address: None,
             target_disk: None,
+            pci_devices: Vec::new(),
         }
     }
 
@@ -205,5 +229,6 @@ mod tests {
                 "{key} must be omitted when unknown"
             );
         }
+        assert_eq!(json["pciDevices"], serde_json::json!([]));
     }
 }

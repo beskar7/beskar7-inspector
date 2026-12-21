@@ -18,12 +18,12 @@ firmware they declare, and the mountpoints it needs), and
 takes the kernel from Alpine's `linux-lts`. An operator serves these two files to
 the boot infrastructure the controller's iPXE script points at.
 
-> **Status:** the inspector implements contract v5 (the provisioning-complete
-> and provision-failed callbacks, clean mode, inspect mode and the `Generic`
-> config drive). This repository's CI runs `cargo fmt --check`, `cargo clippy
+> **Status:** the inspector implements contract v5.2 (the provisioning-complete
+> and provision-failed callbacks, clean mode, inspect mode, the `Generic`
+> config drive, PCI devices in the report and the power-off handoff). This repository's CI runs `cargo fmt --check`, `cargo clippy
 > -D warnings`, `cargo test --all-targets` (unit and contract-fixture tests), a
 > build on the minimum supported Rust version, and a byte-for-byte check of the
-> vendored contract fixtures against Beskar7's `contract/v5` tag. No CI job
+> vendored contract fixtures against Beskar7's `contract/v5.2` tag. No CI job
 > boots the image, here or in Beskar7: Beskar7's end-to-end jobs use a
 > simulator, `cmd/mock-inspector`, instead. `make test-vm` boots the image in
 > QEMU by hand and stops after cmdline parsing, without a live controller. Full
@@ -44,13 +44,13 @@ src/logger.rs       console logger: every active console, one line format
 src/target_disk.rs  target-disk selection
 src/clean.rs        clean mode: zero both ends of every eligible disk and partition
 src/esp.rs          locate the EFI System Partition (GPT type GUID) on the target disk
-src/efiboot.rs      register the disk's UEFI boot entry over efivarfs (native efibootmgr)
+src/efiboot.rs      register the disk's UEFI boot entry and set BootNext over efivarfs (native efibootmgr)
 src/oem.rs          locate the COS_OEM partition on the target disk
 src/gpt.rs          GPT editing: move the backup header, add/remove a partition
 src/mbr.rs          MBR editing: add/remove a primary partition at the end of the disk
 src/partition_table.rs  the image's GPT or MBR, for the config drive
 src/config_drive.rs the Generic layout's CIDATA config drive: place, find, meta-data
-src/deploy.rs       whole-disk write + ESP loader check + COS_OEM or config drive inject + reboot
+src/deploy.rs       whole-disk write + ESP loader check + COS_OEM or config drive inject + reboot/power off
 src/run.rs          the PID-1 two-phase pipeline
 src/main.rs         thin PID-1 entrypoint over run::run
 tests/contract.rs   golden-fixture report round-trip (shared with beskar7)

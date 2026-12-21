@@ -37,6 +37,21 @@ pub enum ImageLayout {
     },
 }
 
+/// What the inspector does after a `2xx` on `/provisioned` (`beskar7.handoff`, contract v5.2 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Handoff {
+    /// No `beskar7.handoff`: `reboot(2)` into the written disk.
+    #[default]
+    Reboot,
+    /// `beskar7.handoff=power-off`: set `BootNext` to the disk's entry and power off (§9.1 step 7).
+    PowerOff,
+}
+
+/// The cmdline key that selects the handoff after `/provisioned`.
+const HANDOFF_KEY: &str = "beskar7.handoff";
+/// The `beskar7.handoff` value that powers the host off.
+const HANDOFF_POWER_OFF: &str = "power-off";
+
 /// The cmdline key that selects the image layout.
 const LAYOUT_KEY: &str = "beskar7.layout";
 /// The `beskar7.layout` value of a Kairos image, the same as no layout.
@@ -131,6 +146,9 @@ pub struct BootParams {
     /// `beskar7.layout` with `beskar7.hostname` (v5); always [`ImageLayout::Kairos`]
     /// outside [`BootMode::Provision`]. Non-secret.
     pub layout: ImageLayout,
+    /// `beskar7.handoff` (v5.2); always [`Handoff::Reboot`] outside [`BootMode::Provision`].
+    /// Non-secret.
+    pub handoff: Handoff,
 }
 
 /// Errors from parsing the kernel cmdline. Messages never include parameter
@@ -159,6 +177,10 @@ pub enum CmdlineError {
     /// or given twice with different values (§5, fail closed).
     #[error("beskar7.layout is not a known layout")]
     InvalidLayout,
+    /// `beskar7.handoff` was present with a value other than `power-off`, or given
+    /// twice with different values (§5, fail closed).
+    #[error("beskar7.handoff is not a known handoff")]
+    InvalidHandoff,
     /// `beskar7.layout=generic` without a valid `beskar7.hostname`, or with two
     /// different ones (§5, fail closed).
     #[error(
@@ -181,8 +203,9 @@ impl BootParams {
     ///
     /// Non-`beskar7.*` parameters are ignored. On a duplicate `beskar7.*` key the
     /// last occurrence wins, matching kernel cmdline convention, except for
-    /// `beskar7.mode`, `beskar7.layout` on a provisioning boot, and `beskar7.hostname`
-    /// when the layout is `generic`: two different values are refused (§5, fail closed).
+    /// `beskar7.mode`, `beskar7.layout` and `beskar7.handoff` on a provisioning boot, and
+    /// `beskar7.hostname` when the layout is `generic`: two different values are refused
+    /// (§5, fail closed).
     pub fn parse(cmdline: &str) -> Result<Self, CmdlineError> {
         let mut api = None;
         let mut namespace = None;
@@ -200,6 +223,7 @@ impl BootParams {
         let mut mode = None;
         let mut layout = SingleValue::default();
         let mut hostname = SingleValue::default();
+        let mut handoff = SingleValue::default();
 
         for param in cmdline.split_ascii_whitespace() {
             // Split on the FIRST '=' so that base64 '=' padding in beskar7.ca is
@@ -211,6 +235,9 @@ impl BootParams {
                 }
                 if param == LAYOUT_KEY {
                     layout.set("");
+                }
+                if param == HANDOFF_KEY {
+                    handoff.set("");
                 }
                 continue;
             };
@@ -237,6 +264,7 @@ impl BootParams {
                 MODE_KEY => set_mode(&mut mode, value)?,
                 LAYOUT_KEY => layout.set(value),
                 HOSTNAME_KEY => hostname.set(value),
+                HANDOFF_KEY => handoff.set(value),
                 _ => {}
             }
         }
@@ -256,11 +284,13 @@ impl BootParams {
             disk = None;
             ip = None;
             layout = SingleValue::default();
+            handoff = SingleValue::default();
         }
         if layout.conflict {
             return Err(CmdlineError::InvalidLayout);
         }
         let layout = parse_layout(layout.value, hostname)?;
+        let handoff = parse_handoff(handoff)?;
         let ip = ip
             .map(|v| StaticIp::parse(&v).ok_or(CmdlineError::InvalidStaticIp))
             .transpose()?;
@@ -301,6 +331,7 @@ impl BootParams {
             debug,
             mode,
             layout,
+            handoff,
         })
     }
 }
@@ -338,6 +369,18 @@ fn parse_layout(
             _ => Err(CmdlineError::InvalidHostname),
         },
         Some(_) => Err(CmdlineError::InvalidLayout),
+    }
+}
+
+/// The [`Handoff`] for the `beskar7.handoff` values seen; anything but one `power-off` is refused.
+fn parse_handoff(handoff: SingleValue<'_>) -> Result<Handoff, CmdlineError> {
+    if handoff.conflict {
+        return Err(CmdlineError::InvalidHandoff);
+    }
+    match handoff.value {
+        None => Ok(Handoff::Reboot),
+        Some(HANDOFF_POWER_OFF) => Ok(Handoff::PowerOff),
+        Some(_) => Err(CmdlineError::InvalidHandoff),
     }
 }
 
@@ -906,5 +949,53 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(p.layout, ImageLayout::Kairos);
+    }
+
+    #[test]
+    fn no_handoff_reboots() {
+        let p = BootParams::parse(&minimal()).unwrap();
+        assert_eq!(p.handoff, Handoff::Reboot);
+    }
+
+    #[test]
+    fn power_off_handoff_is_parsed() {
+        for extra in [
+            "beskar7.handoff=power-off",
+            "beskar7.handoff=power-off beskar7.handoff=power-off",
+        ] {
+            let p = BootParams::parse(&format!("{} {extra}", minimal())).unwrap();
+            assert_eq!(p.handoff, Handoff::PowerOff, "{extra}");
+        }
+    }
+
+    #[test]
+    fn unknown_or_conflicting_handoff_fails_closed() {
+        for extra in [
+            "beskar7.handoff=reboot",
+            "beskar7.handoff=Power-Off",
+            "beskar7.handoff=",
+            "beskar7.handoff",
+            "beskar7.handoff=power-off beskar7.handoff=kexec",
+        ] {
+            let err = BootParams::parse(&format!("{} {extra}", minimal())).unwrap_err();
+            assert!(
+                matches!(err, CmdlineError::InvalidHandoff),
+                "{extra}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_and_inspect_boots_ignore_the_handoff() {
+        for boot in [
+            CLEAN.to_string(),
+            format!("{} beskar7.mode=inspect", minimal()),
+        ] {
+            for extra in ["beskar7.handoff=power-off", "beskar7.handoff=bogus"] {
+                let p = BootParams::parse(&format!("{boot} {extra}"))
+                    .unwrap_or_else(|e| panic!("{boot} {extra}: {e:?}"));
+                assert_eq!(p.handoff, Handoff::Reboot);
+            }
+        }
     }
 }

@@ -11,6 +11,7 @@
 //! | [`memory`] | SMBIOS Type 17 | `memory[]` — one entry per populated DIMM |
 //! | [`disk`] | `/sys/block` | `disks[]` — one entry per fixed block device |
 //! | [`nic`] | `/sys/class/net` + `getifaddrs` | `nics[]` — one entry per physical NIC |
+//! | [`pci`] | `/sys/bus/pci/devices` | `pciDevices[]`: one entry per PCI function |
 //!
 //! The SMBIOS-backed collectors are split from the raw [`crate::smbios`] parser
 //! on purpose: the parser is semantics-free, while the per-type field offsets
@@ -33,11 +34,12 @@ pub mod cpu;
 pub mod disk;
 pub mod memory;
 pub mod nic;
+pub mod pci;
 pub mod system;
 
 /// Assemble the full inspection report from the live host: parse the SMBIOS
 /// table once (shared by the system, CPU and memory collectors) and pair it with
-/// the live `/sys` view (disks, NICs) and the EFI boot-mode marker.
+/// the live `/sys` view (disks, NICs, PCI functions) and the EFI boot-mode marker.
 ///
 /// SMBIOS is best-effort: a host whose DMI tables are unreadable still yields a
 /// report carrying its disks, NICs and boot mode (the SMBIOS-derived fields are
@@ -49,7 +51,12 @@ pub fn collect() -> InspectionReport {
         smbios_version: smbios::version_from_sysfs(),
         efi_present: Path::new(system::EFI_SYSFS_PATH).exists(),
     };
-    assemble(&firmware, disk::collect(), nic::collect())
+    let live = Live {
+        disks: disk::collect(),
+        nics: nic::collect(),
+        pci_devices: pci::collect(),
+    };
+    assemble(&firmware, live)
 }
 
 /// What the firmware tells us: the SMBIOS table, its version and the EFI marker.
@@ -59,15 +66,18 @@ struct Firmware {
     efi_present: bool,
 }
 
-/// Pure assembly used by [`collect`] and the tests: map the parsed SMBIOS
-/// structures, the EFI marker and the already-collected disks/NICs onto the
-/// report's fields. Keeping this free of I/O makes the field wiring testable
-/// without a live host.
-fn assemble(
-    firmware: &Firmware,
+/// What the live `/sys` view tells us: the disks, NICs and PCI functions.
+struct Live {
     disks: Vec<crate::report::Disk>,
     nics: Vec<crate::report::Nic>,
-) -> InspectionReport {
+    pci_devices: Vec<crate::report::PciDevice>,
+}
+
+/// Pure assembly used by [`collect`] and the tests: map the parsed SMBIOS
+/// structures, the EFI marker and the already-collected `/sys` view onto the
+/// report's fields. Keeping this free of I/O makes the field wiring testable
+/// without a live host.
+fn assemble(firmware: &Firmware, live: Live) -> InspectionReport {
     let structures = firmware.structures.as_slice();
     let system = SystemInfo::from_parts(structures, firmware.efi_present);
     InspectionReport {
@@ -76,8 +86,8 @@ fn assemble(
         serial_number: system.serial_number,
         cpus: cpu::collect(structures),
         memory: memory::collect(structures),
-        disks,
-        nics,
+        disks: live.disks,
+        nics: live.nics,
         boot_mode_detected: system.boot_mode,
         firmware_version: system.firmware_version,
         contract_version: Some(crate::CONTRACT_VERSION.to_string()),
@@ -85,6 +95,7 @@ fn assemble(
         // Set by the run, which knows the NIC it brought up and the disk it selected.
         boot_mac_address: None,
         target_disk: None,
+        pci_devices: live.pci_devices,
     }
 }
 
@@ -148,7 +159,7 @@ pub(crate) mod testutil {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::{Disk, Nic};
+    use crate::report::{Disk, Nic, PciDevice};
     use crate::smbios::{encode_structure, parse_table};
 
     /// Type 1 (System Information): manufacturer @0x04, product @0x05, serial
@@ -225,6 +236,16 @@ mod tests {
         }
     }
 
+    fn sample_pci_device() -> PciDevice {
+        PciDevice {
+            address: "0000:17:00.0".into(),
+            vendor_id: "10de".into(),
+            device_id: "2331".into(),
+            class_code: "030200".into(),
+            numa_node: 0,
+        }
+    }
+
     #[test]
     fn assemble_wires_every_collector_into_the_report() {
         let structures = table(&[
@@ -235,13 +256,19 @@ mod tests {
         ]);
         let disks = vec![sample_disk()];
         let nics = vec![sample_nic()];
+        let pci_devices = vec![sample_pci_device()];
 
         let firmware = Firmware {
             structures,
             smbios_version: Some(smbios::Version::new(2, 8)),
             efi_present: true,
         };
-        let report = assemble(&firmware, disks.clone(), nics.clone());
+        let live = Live {
+            disks: disks.clone(),
+            nics: nics.clone(),
+            pci_devices: pci_devices.clone(),
+        };
+        let report = assemble(&firmware, live);
 
         // Scalar identity comes from the SMBIOS system/BIOS collectors.
         assert_eq!(report.manufacturer, "TestCorp");
@@ -257,9 +284,10 @@ mod tests {
         assert_eq!(report.memory[0].id, "DIMM.A1");
         assert_eq!(report.memory[0].capacity, "16GiB");
 
-        // Disks and NICs are threaded through verbatim from the /sys collectors.
+        // Disks, NICs and PCI functions are threaded through verbatim from the /sys collectors.
         assert_eq!(report.disks, disks);
         assert_eq!(report.nics, nics);
+        assert_eq!(report.pci_devices, pci_devices);
     }
 
     #[test]
@@ -272,7 +300,12 @@ mod tests {
             smbios_version: None,
             efi_present: false,
         };
-        let report = assemble(&firmware, Vec::new(), Vec::new());
+        let live = Live {
+            disks: Vec::new(),
+            nics: Vec::new(),
+            pci_devices: Vec::new(),
+        };
+        let report = assemble(&firmware, live);
         assert_eq!(report.manufacturer, "");
         assert_eq!(report.model, "");
         assert_eq!(report.serial_number, "");
@@ -282,6 +315,7 @@ mod tests {
         assert!(report.memory.is_empty());
         assert!(report.disks.is_empty());
         assert!(report.nics.is_empty());
+        assert!(report.pci_devices.is_empty());
         // The v4.5 fields: the version is always known, the rest are not.
         assert_eq!(
             report.contract_version.as_deref(),
