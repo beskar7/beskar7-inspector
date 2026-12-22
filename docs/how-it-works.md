@@ -93,6 +93,14 @@ Every report (both modes) also carries the optional fields added in v4.5
 inspector brought up) and `targetDisk` (the selected disk). A value the inspector
 can't determine is left out.
 
+Since v5.1 every report also has `pciDevices`: every PCI function under
+`/sys/bus/pci/devices`, bridges and virtual functions included, sorted by
+address, with its vendor, device and class IDs and its NUMA node (`-1` when it
+can't be read or the kernel doesn't know it). The probe reads only the `vendor`,
+`device`, `class` and `numa_node` files. The list is complete or `[]`: a function
+removed during the scan (`ENOENT` or `ENODEV`) is skipped, and any other error
+reading an ID, or a value that isn't the expected hex, sends `[]` and logs why.
+
 ```
 power on → PXE → controller-rendered iPXE → inspector
               Phase 1: probe → POST report (202)
@@ -106,4 +114,4 @@ The wire contract (endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior) is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v5** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v5.1** (`CONTRACT_VERSION` in `src/lib.rs`).
