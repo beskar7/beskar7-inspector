@@ -2,7 +2,11 @@
 
 use ureq::http::header::{HeaderMap, WWW_AUTHENTICATE};
 
-const BEARER_SCHEME: &str = "bearer";
+/// The authentication scheme of registry tokens.
+pub(super) const BEARER: &str = "Bearer";
+const PARAM_REALM: &str = "realm";
+const PARAM_SERVICE: &str = "service";
+const PARAM_SCOPE: &str = "scope";
 
 /// Where and how to ask for an anonymous token.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +28,7 @@ impl BearerChallenge {
 
     fn parse(header: &str) -> Option<Self> {
         let (scheme, params) = header.trim().split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case(BEARER_SCHEME) {
+        if !scheme.eq_ignore_ascii_case(BEARER) {
             return None;
         }
         let params = auth_params(params);
@@ -35,9 +39,9 @@ impl BearerChallenge {
                 .map(|(_, value)| value.to_string())
         };
         Some(Self {
-            realm: param("realm")?,
-            service: param("service"),
-            scope: param("scope"),
+            realm: param(PARAM_REALM)?,
+            service: param(PARAM_SERVICE),
+            scope: param(PARAM_SCOPE),
         })
     }
 }

@@ -77,7 +77,7 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// 19 Mbit/s — far below anything a provisioning LAN serving the boot images
 /// should manage. A real transfer finishing slower than that is already broken.
 /// The controller's --deployment-timeout remains the outer backstop.
-const RECV_BODY_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+pub(crate) const RECV_BODY_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// At most one progress line per interval: a serial console is slow.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 const HEADER_CONTENT_LENGTH: &str = "content-length";
@@ -131,6 +131,15 @@ pub enum ImageError {
     /// The registry did not grant an anonymous pull.
     #[error("the image registry refused an anonymous pull")]
     RegistryAuth,
+    /// The registry sent the inspector to an address of the host itself or its link.
+    #[error("the image registry led to a loopback or link-local address")]
+    LocalAddress,
+    /// The registry redirected in a loop or to something that is not an http(s) URL.
+    #[error("the image registry sent a redirect that cannot be followed")]
+    BadRedirect,
+    /// The download of an OCI image ran out of time.
+    #[error("the image download took too long")]
+    DownloadTimeout,
     /// An OCI blob did not have the size its descriptor declares.
     #[error("OCI blob size mismatch: expected {expected} bytes, got {got}")]
     BlobSize {

@@ -427,9 +427,7 @@ pub enum DeployError {
 /// the §8.1 build-default ceiling; the effective cap is the smaller of it and the
 /// disk's capacity. Returns the size of the written image on a verified match.
 ///
-/// For an `oci://` image (v5.3 §8.3) `target_digest` is the manifest digest and
-/// `build_max_bytes` does not apply. The device is opened only after the manifest
-/// and config passed their checks.
+/// For an `oci://` image (v5.3 §8.3) `target_digest` is the manifest's and `build_max_bytes` does not apply.
 ///
 /// On a verified-matching digest this leaves the whole-disk image on the device,
 /// flushed; the caller may then proceed to step 5.3 (re-read partitions, mount

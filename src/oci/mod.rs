@@ -7,6 +7,7 @@
 //!
 //!   * [`reference`] parses the `oci://` reference.
 //!   * [`registry`] talks to the registry: scheme, anonymous token, redirects, retries.
+//!   * [`resolver`] keeps redirects and token realms off local addresses.
 //!   * [`manifest`] turns the manifest and config into a checked [`ImagePlan`].
 //!   * [`write`] zeroes the gaps of the plan and writes its chunks.
 //!
@@ -17,6 +18,8 @@ mod auth;
 pub mod manifest;
 pub mod reference;
 pub mod registry;
+mod resolver;
+mod tls_probe;
 pub mod write;
 
 #[cfg(test)]
@@ -27,7 +30,7 @@ use crate::logger::{format_bytes, TARGET_IMAGE};
 
 use manifest::{ImagePlan, Manifest};
 use reference::OciReference;
-use registry::Registry;
+use registry::{Limits, Registry};
 use write::TargetDevice;
 
 /// An OCI image whose manifest and config passed every check that comes before the write.
@@ -45,7 +48,11 @@ impl OciImage {
         disk_bytes: u64,
     ) -> Result<Self, ImageError> {
         log::info!(target: TARGET_IMAGE, "fetching {reference}, manifest {digest}");
-        Self::resolve_from(Registry::connect(reference)?, digest, disk_bytes)
+        Self::resolve_from(
+            Registry::connect(reference, Limits::default())?,
+            digest,
+            disk_bytes,
+        )
     }
 
     fn resolve_from(
@@ -66,9 +73,7 @@ impl OciImage {
         Ok(Self { registry, plan })
     }
 
-    /// Write the image to `dev`, verifying every chunk. Returns the disk size of the image.
-    ///
-    /// On any error the caller MUST NOT mount, inject or reboot (§8.3).
+    /// Write the image to `dev` and return its disk size; after an error the disk MUST NOT be booted (§8.3).
     pub fn write_to<D: TargetDevice>(&mut self, dev: &mut D) -> Result<u64, ImageError> {
         write::write_plan(&mut self.registry, &self.plan, dev)?;
         Ok(self.plan.total_size)

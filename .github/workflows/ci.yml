@@ -40,6 +40,9 @@ jobs:
       - name: Test (unit + contract)
         run: cargo test --all-targets --verbose
 
+      - name: Test the OCI image write on block devices
+        run: scripts/test-block-device.sh
+
       - name: Test the release gate
         run: scripts/release-gate-test.sh
 

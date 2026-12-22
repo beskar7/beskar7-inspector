@@ -915,7 +915,12 @@ fn deploy_error_reason(e: &DeployError) -> &'static str {
         DeployError::Image(ImageError::RegistryAuth) => "image registry refused anonymous pull",
         DeployError::Image(ImageError::BlobSize { .. }) => "image blob size mismatch",
         DeployError::Image(
-            ImageError::Http(_) | ImageError::Transport(_) | ImageError::Read(_),
+            ImageError::Http(_)
+            | ImageError::Transport(_)
+            | ImageError::Read(_)
+            | ImageError::LocalAddress
+            | ImageError::BadRedirect
+            | ImageError::DownloadTimeout,
         ) => "image fetch failed",
         DeployError::Image(ImageError::Write(_)) | DeployError::Sync(_) => {
             "whole-disk write failed"

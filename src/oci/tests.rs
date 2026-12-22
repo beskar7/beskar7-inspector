@@ -11,12 +11,16 @@ use serde_json::{json, Value};
 
 use super::manifest::{MANIFEST_MEDIA_TYPE, MAX_CONFIG_BYTES};
 use super::reference::OciReference;
-use super::registry::{Registry, MAX_MANIFEST_BYTES};
+use super::registry::{Limits, Registry, MAX_MANIFEST_BYTES};
+use super::resolver::TEST_STORAGE_HOST;
 use super::write::TargetDevice;
 use super::OciImage;
 use crate::clean::{zero_ranges, Extent};
 use crate::image::{ImageError, Sha256Digest};
 use crate::probe::testutil::Scratch;
+
+mod block_device;
+mod limits;
 
 const REPOSITORY: &str = "images/os";
 const TOKEN: &str = "anonymous-token";
@@ -41,6 +45,8 @@ struct Reply {
     body: Vec<u8>,
     /// Bytes of the body to leave out after announcing its full length.
     cut: usize,
+    /// Send the body one byte at a time, this far apart.
+    trickle: Option<Duration>,
 }
 
 impl Reply {
@@ -50,6 +56,7 @@ impl Reply {
             headers: Vec::new(),
             body: body.into(),
             cut: 0,
+            trickle: None,
         }
     }
 
@@ -73,8 +80,12 @@ struct Server {
 }
 
 impl Server {
-    fn start(mut handler: impl FnMut(&Seen) -> Reply + Send + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    fn start(handler: impl FnMut(&Seen) -> Reply + Send + 'static) -> Self {
+        Self::start_on("127.0.0.1", handler)
+    }
+
+    fn start_on(host: &str, mut handler: impl FnMut(&Seen) -> Reply + Send + 'static) -> Self {
+        let listener = TcpListener::bind((host, 0)).expect("bind");
         let port = listener.local_addr().expect("addr").port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
@@ -89,6 +100,12 @@ impl Server {
             }
         });
         Self { port, seen }
+    }
+
+    /// The test image on this server.
+    fn reference(&self) -> OciReference {
+        let url = format!("oci://127.0.0.1:{}/{REPOSITORY}:v1", self.port);
+        OciReference::parse(&url).expect("reference")
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -132,7 +149,15 @@ fn write_reply(mut stream: &TcpStream, reply: &Reply) -> io::Result<()> {
         write!(stream, "{name}: {value}\r\n")?;
     }
     stream.write_all(b"\r\n")?;
-    stream.write_all(&reply.body[..reply.body.len() - reply.cut])
+    let body = &reply.body[..reply.body.len() - reply.cut];
+    let Some(pause) = reply.trickle else {
+        return stream.write_all(body);
+    };
+    for byte in body {
+        stream.write_all(&[*byte])?;
+        std::thread::sleep(pause);
+    }
+    Ok(())
 }
 
 /// An image to publish: its manifest, blobs and the disk it should produce.
@@ -145,8 +170,15 @@ struct Fixture {
 impl Fixture {
     /// An image with `chunks` as `(offset, bytes)`.
     fn new(chunks: &[(usize, Vec<u8>)]) -> Self {
+        let mut fixture = Self::sized(TOTAL_BYTES, chunks);
+        fixture.expected.resize(DISK_BYTES, DIRTY);
+        fixture
+    }
+
+    /// Like [`Self::new`] for an image of `total` bytes, with no disk after its end.
+    fn sized(total: usize, chunks: &[(usize, Vec<u8>)]) -> Self {
         let config = json!({
-            "totalSize": TOTAL_BYTES,
+            "totalSize": total,
             "chunkSize": 4096,
             "format": "raw",
             "osType": "linux",
@@ -154,7 +186,7 @@ impl Fixture {
         .to_string()
         .into_bytes();
         let mut blobs = HashMap::new();
-        let mut expected = vec![0; TOTAL_BYTES];
+        let mut expected = vec![0; total];
         let mut layers = Vec::new();
         for (offset, bytes) in chunks {
             if let Some(range) = expected.get_mut(*offset..*offset + bytes.len()) {
@@ -174,7 +206,6 @@ impl Fixture {
             "layers": layers,
         });
         blobs.insert(Sha256Digest::of(&config).to_string(), config);
-        expected.resize(DISK_BYTES, DIRTY);
         Self {
             manifest,
             blobs,
@@ -270,15 +301,26 @@ fn deploy(
     digest: &Sha256Digest,
     disk_bytes: usize,
 ) -> (Result<u64, ImageError>, Vec<u8>) {
+    let limits = Limits {
+        retry_delay: Duration::ZERO,
+        ..Limits::default()
+    };
+    deploy_within(server, digest, disk_bytes, limits)
+}
+
+/// [`deploy`] with other time limits.
+fn deploy_within(
+    server: &Server,
+    digest: &Sha256Digest,
+    disk_bytes: usize,
+    limits: Limits,
+) -> (Result<u64, ImageError>, Vec<u8>) {
     let scratch = Scratch::new("oci-disk");
     let path = scratch.path().join("disk.img");
     std::fs::write(&path, vec![DIRTY; disk_bytes]).unwrap();
-    let url = format!("oci://127.0.0.1:{}/{REPOSITORY}:v1", server.port);
-    let reference = OciReference::parse(&url).expect("reference");
     let file = File::options().write(true).open(&path).unwrap();
-    let mut registry = Registry::connect(&reference).expect("http fallback");
-    registry.set_retry_delay(Duration::ZERO);
-    let result = OciImage::resolve_from(registry, digest, disk_bytes as u64)
+    let result = Registry::connect(&server.reference(), limits)
+        .and_then(|registry| OciImage::resolve_from(registry, digest, disk_bytes as u64))
         .and_then(|mut image| image.write_to(&mut FileDisk(file)));
     let mut disk = Vec::new();
     File::open(&path).unwrap().read_to_end(&mut disk).unwrap();
@@ -423,15 +465,14 @@ fn a_registry_that_refuses_anonymous_pulls_is_reported() {
 #[test]
 fn a_blob_redirect_is_followed_without_the_token() {
     let fixture = Fixture::sparse();
-    let storage = Server::start(fixture.handler());
+    let storage = Server::start_on(TEST_STORAGE_HOST, fixture.handler());
     let storage_port = storage.port;
     let mut registry = fixture.handler();
     let server = Server::start(with_token(move |request| {
         if !request.path.contains("/blobs/") {
             return registry(request);
         }
-        // `localhost` is another host than the `127.0.0.1` of the registry.
-        let location = format!("http://localhost:{storage_port}{}", request.path);
+        let location = format!("http://{TEST_STORAGE_HOST}:{storage_port}{}", request.path);
         Reply::status(307).header("Location", location)
     }));
     announce_port(&server);
@@ -449,7 +490,7 @@ fn redirects_are_bounded_and_stay_on_http() {
     let looping = Server::start(|r| Reply::status(302).header("Location", format!("{}x", r.path)));
     assert!(matches!(
         deploy(&looping, &fixture.digest(), DISK_BYTES).0,
-        Err(ImageError::Transport(_))
+        Err(ImageError::BadRedirect)
     ));
     assert!(looping.seen().len() < 10);
 
@@ -457,7 +498,7 @@ fn redirects_are_bounded_and_stay_on_http() {
         Server::start(|_| Reply::status(302).header("Location", "file:///etc/passwd".to_string()));
     assert!(matches!(
         deploy(&local, &fixture.digest(), DISK_BYTES).0,
-        Err(ImageError::Transport(_))
+        Err(ImageError::BadRedirect)
     ));
 }
 

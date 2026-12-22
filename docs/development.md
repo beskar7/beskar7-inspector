@@ -9,6 +9,7 @@ cargo clippy --all-targets -- -D warnings      # lint (CI-enforced)
 make check                                     # all three of the above
 make image                                     # build build/vmlinuz + build/initrd.img
 make test-vm                                   # boot the image in QEMU (Phase 1 smoke)
+make test-block-device                         # write a sparse OCI image to loop devices, needs sudo (CI-enforced)
 ```
 
 `make image` produces the two boot files (`build/vmlinuz`, `build/initrd.img`)
