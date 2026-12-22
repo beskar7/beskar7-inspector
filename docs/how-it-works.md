@@ -29,21 +29,25 @@ parameters on the kernel cmdline. The inspector then runs two phases:
 
    The image can also come from an OCI registry (v5.3), with
    `beskar7.target=oci://<registry>/<repository>[:<tag>]` and
-   `beskar7.target-digest` set to the digest of its manifest. Such an image is
-   stored in chunks, so only the parts of the disk that hold data are downloaded.
-   The inspector fetches the manifest by digest (the tag is only logged) and
-   checks it, the image config and the disk size before it opens the disk. It
-   then zeroes every range up to the image size that no chunk covers, since the
-   disk can hold a previous tenant's data, and streams each chunk to its offset
-   while verifying its size and SHA-256. A broken request is tried up to three
-   times; a digest mismatch fails the deploy at once. All requests together have
-   two hours, the time an http(s) image gets. The registry must
-   allow anonymous pulls. It is tried over https first, then over plain http when
-   no TLS connection can be made. Redirects are followed (at most five per
-   request), and the registry token is never sent to another host. A redirect or
-   token realm on another host than the registry's is refused when it has a
-   loopback or link-local address. The 16 GiB
-   limit of http(s) images does not apply.
+   `beskar7.target-digest` set to the digest of its manifest. Such an image
+   uses the neutral `rawdisk` media types or KubeSwift's, never a mix. It is
+   stored in chunks, so only the parts of the disk that hold data are
+   downloaded. With the neutral names it can also be one layer with the whole
+   disk, as a plain `oras push` makes it: its size is then the disk size, no
+   config is needed, and the zeros are downloaded too. The inspector fetches
+   the manifest by digest (the tag is only logged) and checks it, the image
+   config and the disk size before it opens the disk. It then zeroes every
+   range up to the image size that no chunk covers, since the disk can hold a
+   previous tenant's data, and streams each chunk to its offset while verifying
+   its size and SHA-256. A broken request is tried up to three times, each time
+   from the start of its layer; a digest mismatch fails the deploy at once. All
+   requests together have two hours, the time an http(s) image gets. The
+   registry must allow anonymous pulls. It is tried over https first, then over
+   plain http when no TLS connection can be made. Redirects are followed (at
+   most five per request), and the registry token is never sent to another
+   host. A redirect or token realm on another host than the registry's is
+   refused when it has a loopback or link-local address. The 16 GiB limit of
+   http(s) images does not apply.
 
    With `beskar7.layout=generic` (v5, for Ubuntu, Debian or RHEL-like cloud
    images) there is no `COS_OEM`. The inspector adds an 8 MiB partition at the

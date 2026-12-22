@@ -164,7 +164,7 @@ impl Registry {
         Ok(bytes)
     }
 
-    /// The verified config bytes. `blob.size` bounds what is held in memory.
+    /// The verified config bytes, at most `blob.size` of them.
     pub fn fetch_config(&mut self, blob: &Blob) -> Result<Vec<u8>, ImageError> {
         self.fetch_blob(blob, |body| {
             let mut bytes = Vec::new();

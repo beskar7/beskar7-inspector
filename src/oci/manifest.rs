@@ -2,16 +2,13 @@
 
 use serde::Deserialize;
 
+use super::names::Names;
 use crate::clean::Extent;
 use crate::image::{ImageError, Sha256Digest};
 
 /// Media type of the only manifest kind the inspector accepts.
 pub const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
-/// `artifactType` that marks a manifest as a disk image.
-const ARTIFACT_TYPE: &str = "application/vnd.kubeswift.vmimage.v1";
-const CONFIG_MEDIA_TYPE: &str = "application/vnd.kubeswift.vmimage.config.v1+json";
-const CHUNK_MEDIA_TYPE: &str = "application/vnd.kubeswift.vmdisk.chunk.v1";
-/// The placeholder layer of an all-zero disk; it carries no data.
+/// The placeholder for the layer of an all-zero disk, or for the config of a one-layer image.
 const EMPTY_MEDIA_TYPE: &str = "application/vnd.oci.empty.v1+json";
 const FORMAT_RAW: &str = "raw";
 /// Largest config the inspector fetches (§8.3).
@@ -19,10 +16,18 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 /// `totalSize` and every chunk offset are multiples of this (§8.3).
 const SECTOR_BYTES: u64 = 512;
 
+/// A disk image manifest whose types were checked.
+#[derive(Debug)]
+pub struct Manifest {
+    names: Names,
+    config: Option<Descriptor>,
+    layers: Vec<Descriptor>,
+}
+
 /// The fields of an OCI image manifest the inspector reads.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Manifest {
+struct RawManifest {
     media_type: Option<String>,
     artifact_type: Option<String>,
     config: Option<Descriptor>,
@@ -42,8 +47,26 @@ struct Descriptor {
 
 #[derive(Debug, Default, Deserialize)]
 struct Annotations {
+    #[serde(rename = "rawdisk.chunk.offset")]
+    rawdisk_offset: Option<String>,
     #[serde(rename = "kubeswift.io/chunk-offset")]
-    chunk_offset: Option<String>,
+    kubeswift_offset: Option<String>,
+}
+
+impl Annotations {
+    /// The chunk offset under `names`, refused when the other set's annotation is there too.
+    fn chunk_offset(&self, names: Names) -> Result<Option<&str>, ImageError> {
+        let (own, other) = match names {
+            Names::RawDisk => (&self.rawdisk_offset, &self.kubeswift_offset),
+            Names::KubeSwift => (&self.kubeswift_offset, &self.rawdisk_offset),
+        };
+        if other.is_some() {
+            return Err(ImageError::UnsupportedImage(
+                "a chunk offset uses the other set of names",
+            ));
+        }
+        Ok(own.as_deref())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -85,7 +108,7 @@ pub struct ImagePlan {
 impl Manifest {
     /// Parse manifest bytes that already matched their digest, and check their types.
     pub fn parse(bytes: &[u8]) -> Result<Self, ImageError> {
-        let manifest: Self = serde_json::from_slice(bytes)
+        let manifest: RawManifest = serde_json::from_slice(bytes)
             .map_err(|_| ImageError::UnsupportedImage("the manifest is not valid"))?;
         if manifest
             .media_type
@@ -94,23 +117,48 @@ impl Manifest {
         {
             return Err(ImageError::UnsupportedImage("not an image manifest"));
         }
-        if manifest.artifact_type.as_deref() != Some(ARTIFACT_TYPE) {
-            return Err(ImageError::UnsupportedImage("unknown artifact type"));
-        }
-        Ok(manifest)
+        let names = manifest
+            .artifact_type
+            .as_deref()
+            .and_then(Names::from_artifact_type)
+            .ok_or(ImageError::UnsupportedImage("unknown artifact type"))?;
+        Ok(Self {
+            names,
+            config: manifest.config,
+            layers: manifest.layers,
+        })
     }
 
-    /// The config blob, refused when its type is unknown or it is over the size limit.
-    pub fn config_blob(&self) -> Result<Blob, ImageError> {
-        let config = self
-            .config
-            .as_ref()
-            .filter(|c| c.media_type == CONFIG_MEDIA_TYPE)
-            .ok_or(ImageError::UnsupportedImage("unknown config type"))?;
+    /// The checked config blob, or `None` for the empty config of a one-layer image.
+    pub fn config_blob(&self) -> Result<Option<Blob>, ImageError> {
+        const UNKNOWN: ImageError = ImageError::UnsupportedImage("unknown config type");
+        let config = self.config.as_ref().ok_or(UNKNOWN)?;
+        if config.media_type == EMPTY_MEDIA_TYPE && self.names.allows_one_layer() {
+            return Ok(None);
+        }
+        if config.media_type != self.names.config_media_type() {
+            return Err(UNKNOWN);
+        }
         if config.size > MAX_CONFIG_BYTES {
             return Err(ImageError::UnsupportedImage("the config is too large"));
         }
-        config.blob()
+        config.blob().map(Some)
+    }
+
+    /// The chunks, by offset.
+    fn chunks(&self) -> Result<Vec<Chunk>, ImageError> {
+        let layers: Vec<&Descriptor> = self
+            .layers
+            .iter()
+            .filter(|layer| layer.media_type != EMPTY_MEDIA_TYPE)
+            .collect();
+        let default_offset = (self.names.allows_one_layer() && layers.len() == 1).then_some(0);
+        let mut chunks = layers
+            .into_iter()
+            .map(|layer| layer.chunk(self.names, default_offset))
+            .collect::<Result<Vec<_>, _>>()?;
+        chunks.sort_by_key(|c| (c.offset, c.blob.size));
+        Ok(chunks)
     }
 }
 
@@ -124,15 +172,15 @@ impl Descriptor {
         })
     }
 
-    fn chunk(&self) -> Result<Chunk, ImageError> {
-        if self.media_type != CHUNK_MEDIA_TYPE {
+    /// The chunk this layer holds, at `default_offset` when it names no offset.
+    fn chunk(&self, names: Names, default_offset: Option<u64>) -> Result<Chunk, ImageError> {
+        if self.media_type != names.chunk_media_type() {
             return Err(ImageError::UnsupportedImage("unknown layer type"));
         }
         let offset = self
             .annotations
-            .chunk_offset
-            .as_deref()
-            .and_then(parse_decimal)
+            .chunk_offset(names)?
+            .map_or(default_offset, parse_decimal)
             .filter(|offset| offset % SECTOR_BYTES == 0)
             .ok_or(ImageError::UnsupportedImage("a chunk offset is not valid"))?;
         Ok(Chunk {
@@ -151,14 +199,17 @@ fn parse_decimal(value: &str) -> Option<u64> {
 }
 
 impl ImagePlan {
-    /// Check `manifest` and its `config` bytes against a disk of `disk_bytes`.
-    pub fn new(manifest: &Manifest, config: &[u8], disk_bytes: u64) -> Result<Self, ImageError> {
-        let config: ImageConfig = serde_json::from_slice(config)
-            .map_err(|_| ImageError::UnsupportedImage("the config is not valid"))?;
-        if config.format != FORMAT_RAW {
-            return Err(ImageError::UnsupportedImage("the format is not raw"));
-        }
-        let total_size = config.total_size;
+    /// Check `manifest` and the config [`Manifest::config_blob`] names against a disk of `disk_bytes`.
+    pub fn new(
+        manifest: &Manifest,
+        config: Option<&[u8]>,
+        disk_bytes: u64,
+    ) -> Result<Self, ImageError> {
+        let chunks = manifest.chunks()?;
+        let total_size = match config {
+            Some(config) => configured_size(config)?,
+            None => one_layer_size(&chunks)?,
+        };
         if total_size == 0 || total_size % SECTOR_BYTES != 0 {
             return Err(ImageError::UnsupportedImage("the disk size is not valid"));
         }
@@ -167,13 +218,6 @@ impl ImagePlan {
                 max_bytes: disk_bytes,
             });
         }
-        let mut chunks = manifest
-            .layers
-            .iter()
-            .filter(|layer| layer.media_type != EMPTY_MEDIA_TYPE)
-            .map(Descriptor::chunk)
-            .collect::<Result<Vec<_>, _>>()?;
-        chunks.sort_by_key(|c| (c.offset, c.blob.size));
         let gaps = gaps(&chunks, total_size)?;
         Ok(Self {
             total_size,
@@ -185,6 +229,26 @@ impl ImagePlan {
     /// Bytes to fetch for all chunks.
     pub fn download_bytes(&self) -> u64 {
         self.chunks.iter().map(|c| c.blob.size).sum()
+    }
+}
+
+/// The disk size the image config gives.
+fn configured_size(config: &[u8]) -> Result<u64, ImageError> {
+    let config: ImageConfig = serde_json::from_slice(config)
+        .map_err(|_| ImageError::UnsupportedImage("the config is not valid"))?;
+    if config.format != FORMAT_RAW {
+        return Err(ImageError::UnsupportedImage("the format is not raw"));
+    }
+    Ok(config.total_size)
+}
+
+/// The disk size of an image without a config: its only chunk is the whole disk.
+fn one_layer_size(chunks: &[Chunk]) -> Result<u64, ImageError> {
+    match chunks {
+        [disk] if disk.offset == 0 => Ok(disk.blob.size),
+        _ => Err(ImageError::UnsupportedImage(
+            "an image without a config needs one chunk at offset 0",
+        )),
     }
 }
 
@@ -227,7 +291,7 @@ mod tests {
 
     fn layer(offset: &str, size: u64) -> Value {
         json!({
-            "mediaType": CHUNK_MEDIA_TYPE,
+            "mediaType": Names::KubeSwift.chunk_media_type(),
             "digest": Sha256Digest::of(offset.as_bytes()).to_string(),
             "size": size,
             "annotations": {"kubeswift.io/chunk-offset": offset},
@@ -238,9 +302,9 @@ mod tests {
         json!({
             "schemaVersion": 2,
             "mediaType": MANIFEST_MEDIA_TYPE,
-            "artifactType": ARTIFACT_TYPE,
+            "artifactType": Names::KubeSwift.artifact_type(),
             "config": {
-                "mediaType": CONFIG_MEDIA_TYPE,
+                "mediaType": Names::KubeSwift.config_media_type(),
                 "digest": Sha256Digest::of(b"config").to_string(),
                 "size": 6,
             },
@@ -254,7 +318,7 @@ mod tests {
 
     fn plan_with(layers: Value, config: Value) -> Result<ImagePlan, ImageError> {
         let manifest = parse(&manifest(layers)).expect("manifest");
-        ImagePlan::new(&manifest, config.to_string().as_bytes(), DISK)
+        ImagePlan::new(&manifest, Some(config.to_string().as_bytes()), DISK)
     }
 
     fn plan(layers: Value) -> Result<ImagePlan, ImageError> {
@@ -373,7 +437,7 @@ mod tests {
         let index = json!({
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.index.v1+json",
-            "artifactType": ARTIFACT_TYPE,
+            "artifactType": Names::KubeSwift.artifact_type(),
             "manifests": [],
         });
         assert_eq!(refused(parse(&index)), "not an image manifest");

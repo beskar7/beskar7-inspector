@@ -9,20 +9,19 @@ pub const OCI_SCHEME: &str = "oci://";
 /// Longest tag the OCI distribution spec allows.
 const MAX_TAG_CHARS: usize = 128;
 
-/// A parsed `oci://` reference. The tag is informational: it is logged, never resolved.
+/// A parsed `oci://` reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OciReference {
     /// `host[:port]` of the registry.
     pub registry: String,
     /// Repository path, without the tag.
     pub repository: String,
-    /// The tag, when the reference has one.
+    /// The tag, when the reference has one; it is logged, never resolved.
     pub tag: Option<String>,
 }
 
 impl OciReference {
-    /// Parse `url`, applying the same rules as the controller. A digest inside the
-    /// reference is refused: `beskar7.target-digest` is the only one (§8.3).
+    /// Parse `url` by the controller's rules, which allow no digest in it (§8.3).
     pub fn parse(url: &str) -> Result<Self, ImageError> {
         Self::parse_parts(url).ok_or(ImageError::InvalidReference)
     }

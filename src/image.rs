@@ -66,11 +66,9 @@ const READ_BUF_BYTES: usize = 1024 * 1024;
 /// TCP connect timeout. Generous: a freshly-PXE-booted host may be on a slow or
 /// congested provisioning network.
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Total budget for receiving the image body, starting once response headers
-/// arrive. ureq 3 has no per-read inactivity timeout — `timeout_recv_body` is a
-/// whole-body budget and is explicitly "not restarted for each read" — so the
-/// ureq 2 behaviour (bound a stalled server, never cap a legitimately large
-/// download) cannot be expressed directly.
+/// Total budget for receiving an image: the body of an http(s) download, or all
+/// registry requests of an OCI image together. It is not restarted for each read,
+/// so it also caps a slow download that still makes progress.
 ///
 /// Two hours is chosen to be loose enough that it can only ever catch a stall:
 /// DEFAULT_MAX_IMAGE_BYTES is 16 GiB, which this budget covers at roughly

@@ -21,6 +21,7 @@ use crate::probe::testutil::Scratch;
 
 mod block_device;
 mod limits;
+mod neutral_names;
 
 const REPOSITORY: &str = "images/os";
 const TOKEN: &str = "anonymous-token";
