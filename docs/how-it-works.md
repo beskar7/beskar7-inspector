@@ -16,6 +16,17 @@ parameters on the kernel cmdline. The inspector then runs two phases:
    `COS_OEM` partition, and `reboot(2)` into
    the provisioned OS.
 
+   With `beskar7.handoff=power-off` (v5.2, on every claim boot from a v5.2
+   controller) the inspector does not reboot. After the `2xx` on
+   `/provisioned` it sets `BootNext` to the disk's boot entry and powers the
+   host off. The controller then waits for any pre-boot hook and powers the host
+   on, and the firmware boots the disk once even if PXE comes first in
+   `BootOrder`. If `BootNext` can't be written (no boot entry, legacy BIOS boot,
+   NVRAM refused), the inspector logs it and still powers off. If the power-off
+   fails, the inspector parks and the controller forces the host off. The
+   inspector refuses any other `beskar7.handoff` value before it calls an
+   endpoint or touches a disk. Clean and inspect boots ignore the parameter.
+
    With `beskar7.layout=generic` (v5, for Ubuntu, Debian or RHEL-like cloud
    images) there is no `COS_OEM`. The inspector adds an 8 MiB partition at the
    end of the disk, formats it vfat with the label `CIDATA`, and writes `user-data` (the bootstrap data, verbatim),
@@ -109,10 +120,12 @@ power on → PXE → controller-rendered iPXE → inspector
                        → UEFI boot entry for the ESP → inject COS_OEM config
                          (generic: → CIDATA config drive instead)
                        → reboot → target OS
+                         (handoff=power-off: → BootNext → power off,
+                          the controller powers on → target OS)
 ```
 
 The wire contract (endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior) is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v5.1** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v5.2** (`CONTRACT_VERSION` in `src/lib.rs`).
