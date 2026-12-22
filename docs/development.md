@@ -18,12 +18,12 @@ firmware they declare, and the mountpoints it needs), and
 takes the kernel from Alpine's `linux-lts`. An operator serves these two files to
 the boot infrastructure the controller's iPXE script points at.
 
-> **Status:** the inspector implements contract v5.2 (the provisioning-complete
+> **Status:** the inspector implements contract v5.3 (the provisioning-complete
 > and provision-failed callbacks, clean mode, inspect mode, the `Generic`
 > config drive, PCI devices in the report, the power-off handoff and `oci://` images). This repository's CI runs `cargo fmt --check`, `cargo clippy
 > -D warnings`, `cargo test --all-targets` (unit and contract-fixture tests), a
 > build on the minimum supported Rust version, and a byte-for-byte check of the
-> vendored contract fixtures against Beskar7's `contract/v5.2` tag. No CI job
+> vendored contract fixtures against Beskar7's `contract/v5.3` tag. No CI job
 > boots the image, here or in Beskar7: Beskar7's end-to-end jobs use a
 > simulator, `cmd/mock-inspector`, instead. `make test-vm` boots the image in
 > QEMU by hand and stops after cmdline parsing, without a live controller. Full

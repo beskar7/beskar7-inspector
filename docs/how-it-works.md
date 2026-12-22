@@ -27,7 +27,7 @@ parameters on the kernel cmdline. The inspector then runs two phases:
    inspector refuses any other `beskar7.handoff` value before it calls an
    endpoint or touches a disk. Clean and inspect boots ignore the parameter.
 
-   The image can also come from an OCI registry (v5.2), with
+   The image can also come from an OCI registry (v5.3), with
    `beskar7.target=oci://<registry>/<repository>[:<tag>]` and
    `beskar7.target-digest` set to the digest of its manifest. Such an image is
    stored in chunks, so only the parts of the disk that hold data are downloaded.
@@ -143,4 +143,4 @@ The wire contract (endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior) is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v5.2** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v5.3** (`CONTRACT_VERSION` in `src/lib.rs`).

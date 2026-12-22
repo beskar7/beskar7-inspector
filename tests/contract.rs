@@ -42,7 +42,7 @@ const GOLDEN_INSPECT_BOOT_CMDLINE: &str =
 const GOLDEN_GENERIC_BOOT_CMDLINE: &str =
     include_str!("../test/contract/golden_generic_boot_cmdline.txt");
 
-/// The v5.2 fixture: the byte-exact `/boot` render for an `oci://` image.
+/// The v5.3 fixture: the byte-exact `/boot` render for an `oci://` image.
 const GOLDEN_OCI_BOOT_CMDLINE: &str = include_str!("../test/contract/golden_oci_boot_cmdline.txt");
 
 /// The v5 fixture: the `CIDATA` config drive the inspector writes for `Generic`.
@@ -304,7 +304,7 @@ fn golden_claim_boot_cmdlines_carry_the_power_off_handoff() {
     }
 }
 
-/// The v5.2 render carries an `oci://` target the inspector accepts (§5, §8.3).
+/// The v5.3 render carries an `oci://` target the inspector accepts (§5, §8.3).
 #[test]
 fn golden_oci_boot_cmdline_parses_to_a_valid_reference() {
     let kernel_line = GOLDEN_OCI_BOOT_CMDLINE

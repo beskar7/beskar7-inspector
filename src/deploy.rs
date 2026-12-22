@@ -63,7 +63,7 @@
 //! on a full-length digest match, bounded by `min(build max, disk capacity)`. On
 //! any mismatch/short-read/size-breach the caller MUST NOT proceed to
 //! mount/inject/reboot; the unbootable disk is recovered on the next attempt.
-//! An `oci://` image (v5.2 §8.3) is bounded by the disk capacity alone and its
+//! An `oci://` image (v5.3 §8.3) is bounded by the disk capacity alone and its
 //! chunks are verified one by one ([`crate::oci`]).
 //!
 //! ## Mount lifetime & failure cleanup (§9.1 5.4–5.5, finding H2)
@@ -427,7 +427,7 @@ pub enum DeployError {
 /// the §8.1 build-default ceiling; the effective cap is the smaller of it and the
 /// disk's capacity. Returns the size of the written image on a verified match.
 ///
-/// For an `oci://` image (v5.2 §8.3) `target_digest` is the manifest digest and
+/// For an `oci://` image (v5.3 §8.3) `target_digest` is the manifest digest and
 /// `build_max_bytes` does not apply. The device is opened only after the manifest
 /// and config passed their checks.
 ///

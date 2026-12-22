@@ -1,4 +1,4 @@
-//! Raw disk images stored in chunks in an OCI registry (contract v5.2 §8.3).
+//! Raw disk images stored in chunks in an OCI registry (contract v5.3 §8.3).
 //!
 //! With `beskar7.target=oci://<registry>/<repository>[:<tag>]` the image is an OCI
 //! artifact whose layers are ranges of the disk. `beskar7.target-digest` pins the
