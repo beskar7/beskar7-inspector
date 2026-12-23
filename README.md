@@ -26,7 +26,7 @@ disk write happens inside the binary.
 You don't need to build it. Each release publishes `vmlinuz` and `initrd.img` for your boot server:
 
 ```bash
-TAG=v0.8.0   # the release you install
+TAG=v0.9.0   # the release you install
 REL=https://github.com/beskar7/beskar7-inspector/releases/download/$TAG
 curl -fsSLO $REL/vmlinuz
 curl -fsSLO $REL/initrd.img
