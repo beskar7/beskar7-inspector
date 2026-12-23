@@ -82,7 +82,7 @@ jobs:
           git clone --depth 1 --branch "$ref" \
             https://github.com/beskar7/beskar7 beskar7-upstream
           rc=0
-          for f in VERSION golden_inspection_report.json golden_boot_cmdline.txt golden_provider_id_artifact.json golden_network_data_artifact.json golden_inspect_boot_cmdline.txt; do
+          for f in VERSION golden_inspection_report.json golden_boot_cmdline.txt golden_provider_id_artifact.json golden_network_data_artifact.json golden_inspect_boot_cmdline.txt golden_generic_boot_cmdline.txt golden_config_drive_artifact.json; do
             if diff -u "beskar7-upstream/test/contract/$f" "test/contract/$f" > "/tmp/diff-$f" 2>&1; then
               echo "  IDENTICAL  $f"
             else
@@ -235,7 +235,7 @@ jobs:
 
       # Sign by DIGEST (tags are mutable; digests are not). Keyless OIDC — no key
       # to manage. Verify with:
-      #   cosign verify ghcr.io/beskar7/beskar7-inspector:contract-v5 \
+      #   cosign verify ghcr.io/beskar7/beskar7-inspector:contract-v5.2 \
       #     --certificate-identity https://github.com/beskar7/beskar7-inspector/.github/workflows/release.yml@refs/tags/<tag> \
       #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
       - name: Sign image (keyless)
