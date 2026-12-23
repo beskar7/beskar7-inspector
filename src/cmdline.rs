@@ -374,6 +374,7 @@ fn parse_layout(
 
 /// The [`Handoff`] for the `beskar7.handoff` values seen; anything but one `power-off` is refused.
 fn parse_handoff(handoff: SingleValue<'_>) -> Result<Handoff, CmdlineError> {
+    // Needed only because an older controller never powers the host back on: drop it in the next major contract.
     if handoff.conflict {
         return Err(CmdlineError::InvalidHandoff);
     }

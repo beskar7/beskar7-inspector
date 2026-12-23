@@ -765,7 +765,7 @@ fn esp_boot_entry_step(
 ///     `startup.nsh` fallback and the firmware's removable-media fallback can
 ///     still boot the disk, so the host is never worse off than without the entry.
 ///
-/// Returns the entry number, or `None` when `ensure` failed.
+/// Returns the entry number, or `None` when `ensure` left no entry in place.
 fn register_boot_entry(
     esp: &EspPartition,
     verify: impl FnOnce(&EspPartition) -> Result<(), DeployError>,
@@ -775,7 +775,10 @@ fn register_boot_entry(
     let entry = ensure(esp);
     log::info!(target: TARGET_ESP, "{}", boot_entry_line(&entry, esp));
 
-    Ok(entry.ok().map(|e| e.number))
+    Ok(match entry {
+        Ok(entry) => Some(entry.number),
+        Err(e) => e.entry_number(),
+    })
 }
 
 /// The console line for [`register_boot_entry`]'s outcome, e.g. `UEFI boot entry
@@ -801,10 +804,16 @@ fn boot_entry_line(result: &Result<BootEntry, EfiBootError>, esp: &EspPartition)
             let cause = std::error::Error::source(e)
                 .map(|s| format!(": {s}"))
                 .unwrap_or_default();
+            let dev = esp.dev_path();
+            if let Some(number) = e.entry_number() {
+                return format!(
+                    "warning: UEFI boot entry Boot{number:04X} in place for {dev}, but BootOrder \
+                     not updated ({e}{cause})"
+                );
+            }
             format!(
                 "warning: UEFI boot entry not registered ({e}{cause}); leaving the firmware's \
-                 removable-media fallback to boot {}",
-                esp.dev_path()
+                 removable-media fallback to boot {dev}"
             )
         }
     }
@@ -1489,6 +1498,22 @@ mod tests {
             |_| Ok(boot_entry(efiboot::Outcome::Reused)),
         );
         assert_eq!(got.unwrap(), Some(6));
+    }
+
+    #[test]
+    fn a_refused_boot_order_still_returns_the_entry_for_boot_next() {
+        let refused = || EfiBootError::WriteBootOrder {
+            number: 6,
+            source: std::io::Error::from_raw_os_error(nix::libc::EIO),
+        };
+        let got = register_boot_entry(&located_esp(), |_| Ok(()), |_| Err(refused()));
+        assert_eq!(got.unwrap(), Some(6));
+
+        let line = boot_entry_line(&Err(refused()), &located_esp());
+        assert!(
+            line.starts_with("warning: UEFI boot entry Boot0006 in place for /dev/sda1"),
+            "{line}"
+        );
     }
 
     #[test]
