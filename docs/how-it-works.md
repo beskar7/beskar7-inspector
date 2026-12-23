@@ -99,7 +99,8 @@ address, with its vendor, device and class IDs and its NUMA node (`-1` when it
 can't be read or the kernel doesn't know it). The probe reads only the `vendor`,
 `device`, `class` and `numa_node` files. The list is complete or `[]`: a function
 removed during the scan (`ENOENT` or `ENODEV`) is skipped, and any other error
-reading an ID, or a value that isn't the expected hex, sends `[]` and logs why.
+reading an ID, a value that isn't the expected hex, or more than 2048 functions
+sends `[]` and logs why.
 
 ```
 power on → PXE → controller-rendered iPXE → inspector

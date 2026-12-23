@@ -2,7 +2,7 @@
 //! function under `/sys/bus/pci/devices`, bridges and virtual functions included.
 //!
 //! The list is complete or empty, never partial (§6.1): a function removed during
-//! the scan is skipped, any other read error or malformed value empties the list.
+//! the scan is skipped, any other read error, a malformed value or too many functions empties the list.
 
 use std::fs;
 use std::io;
@@ -27,6 +27,8 @@ const CLASS_DIGITS: usize = 6;
 const HEX_PREFIX: &str = "0x";
 /// `numaNode` when the kernel does not know it.
 const NUMA_NODE_UNKNOWN: i32 = -1;
+/// Most entries the contract allows in `pciDevices` (§6.1).
+const MAX_PCI_DEVICES: usize = 2048;
 
 /// Why the PCI list is sent empty. Carries only sysfs paths and I/O errors.
 #[derive(Debug, thiserror::Error)]
@@ -48,10 +50,16 @@ pub enum PciError {
         /// The number of hex digits expected.
         digits: usize,
     },
+    /// The host has more functions than the contract allows.
+    #[error("{count} PCI functions found, the contract allows {MAX_PCI_DEVICES}")]
+    TooMany {
+        /// The number of functions found.
+        count: usize,
+    },
 }
 
 /// Collect every PCI function from the live `/sys/bus/pci/devices`, or `[]` (logged)
-/// when any of it cannot be read.
+/// when any of it cannot be read or the list is over [`MAX_PCI_DEVICES`].
 pub fn collect() -> Vec<PciDevice> {
     collect_from(Path::new(SYSFS_PCI_DEVICES)).unwrap_or_else(|e| {
         let cause = std::error::Error::source(&e)
@@ -85,6 +93,12 @@ fn collect_from(dir: &Path) -> Result<Vec<PciDevice>, PciError> {
         if let Some(device) = read_function(&dir.join(&address), address)? {
             devices.push(device);
         }
+    }
+
+    if devices.len() > MAX_PCI_DEVICES {
+        return Err(PciError::TooMany {
+            count: devices.len(),
+        });
     }
 
     Ok(devices)
@@ -307,6 +321,26 @@ mod tests {
 
         let err = collect_from(root).unwrap_err();
         assert!(matches!(err, PciError::Read { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn more_functions_than_the_contract_allows_empties_the_whole_list() {
+        let dir = Scratch::new("pci-cap");
+        let root = dir.path();
+        let add = |n: usize| {
+            let address = format!("0000:{:02x}:{:02x}.{}", n >> 8, (n >> 3) & 0x1f, n & 7);
+            function(root, &address, ["0x8086", "0x1565", "0x020000"], None);
+        };
+
+        (0..MAX_PCI_DEVICES).for_each(add);
+        assert_eq!(collect_from(root).unwrap().len(), MAX_PCI_DEVICES);
+
+        add(MAX_PCI_DEVICES);
+        let err = collect_from(root).unwrap_err();
+        assert!(
+            matches!(err, PciError::TooMany { count } if count == MAX_PCI_DEVICES + 1),
+            "{err:?}"
+        );
     }
 
     #[test]
