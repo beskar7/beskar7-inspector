@@ -1605,7 +1605,8 @@ mod tests {
         Probed {
             report: serde_json::from_str(
                 r#"{"manufacturer":"","model":"","serialNumber":"","cpus":[],"memory":[],
-                    "disks":[],"nics":[],"bootModeDetected":"UEFI","firmwareVersion":""}"#,
+                    "disks":[],"nics":[],"bootModeDetected":"UEFI","firmwareVersion":"",
+                    "pciDevices":[]}"#,
             )
             .expect("valid report"),
             target: Ok(some_disk()),

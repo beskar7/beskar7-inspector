@@ -53,8 +53,14 @@ const GOLDEN_TOTAL_CPU_CORES: u32 = 64;
 const GOLDEN_NUM_DIMMS: usize = 4;
 const GOLDEN_NUM_DISKS: usize = 2;
 const GOLDEN_TOTAL_DISK_GB: u64 = 1920;
-const GOLDEN_NUM_NICS: usize = 2;
+const GOLDEN_NUM_NICS: usize = 3;
 const GOLDEN_FIRST_NIC_NUM_IPS: usize = 2;
+const GOLDEN_NUM_PCI_DEVICES: usize = 9;
+const GOLDEN_NUM_PCI_BRIDGES: usize = 2;
+const GOLDEN_NUM_PCI_GPUS: usize = 2;
+const PCI_CLASS_BRIDGE: &str = "06";
+const PCI_CLASS_3D_CONTROLLER: &str = "0302";
+const PCI_VENDOR_NVIDIA: &str = "10de";
 
 const ACCEPTED_MEMORY_SUFFIXES: [&str; 6] = ["GiB", "MiB", "TiB", "GB", "MB", "TB"];
 
@@ -73,7 +79,7 @@ fn golden_fixture_decodes_strictly() {
 #[test]
 fn golden_fixture_carries_the_v4_5_fields() {
     let report: InspectionReport = serde_json::from_str(GOLDEN).expect("decode golden");
-    assert_eq!(report.contract_version.as_deref(), Some("v4.5"));
+    assert_eq!(report.contract_version.as_deref(), Some("v5.1"));
     assert_eq!(
         report.system_uuid.as_deref(),
         Some("4c4c4544-0042-3510-8051-b4c04f565431")
@@ -83,6 +89,39 @@ fn golden_fixture_carries_the_v4_5_fields() {
     assert!(report.nics.iter().any(|n| n.mac_address == boot_mac));
     let target = report.target_disk.as_deref().expect("targetDisk");
     assert!(report.disks.iter().any(|d| d.name == target));
+}
+
+/// The v5.1 `pciDevices` list decodes, sorted by address, in the §6.1 forms.
+#[test]
+fn golden_fixture_carries_the_v5_1_pci_devices() {
+    let report: InspectionReport = serde_json::from_str(GOLDEN).expect("decode golden");
+    let pci = &report.pci_devices;
+    assert_eq!(pci.len(), GOLDEN_NUM_PCI_DEVICES);
+    assert!(pci.windows(2).all(|w| w[0].address < w[1].address));
+
+    let hex = |v: &str, n: usize| {
+        v.len() == n
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    for d in pci {
+        assert!(hex(&d.vendor_id, 4) && hex(&d.device_id, 4), "{d:?}");
+        assert!(hex(&d.class_code, 6), "{d:?}");
+        assert!(d.numa_node >= -1, "{d:?}");
+    }
+
+    let bridges = pci
+        .iter()
+        .filter(|d| d.class_code.starts_with(PCI_CLASS_BRIDGE))
+        .count();
+    assert_eq!(bridges, GOLDEN_NUM_PCI_BRIDGES);
+    let gpus = pci
+        .iter()
+        .filter(|d| {
+            d.vendor_id == PCI_VENDOR_NVIDIA && d.class_code.starts_with(PCI_CLASS_3D_CONTROLLER)
+        })
+        .count();
+    assert_eq!(gpus, GOLDEN_NUM_PCI_GPUS);
 }
 
 /// A report without the v4.5 fields serializes to the v4.4 shape (what an older
