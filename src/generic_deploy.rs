@@ -41,8 +41,8 @@ pub(crate) trait GenericSteps {
     fn add(&self) -> Result<AddedDrive, ConfigDriveError>;
     /// Re-read the target disk's partition table.
     fn reread(&self) -> Result<(), RunError>;
-    /// Register the UEFI boot entry for the ESP.
-    fn esp(&self) -> Result<(), RunError>;
+    /// Register the UEFI boot entry for the ESP; returns its number when registered.
+    fn esp(&self) -> Result<Option<u16>, RunError>;
     /// Find the drive the kernel exposes for `added`.
     fn find(&self, added: &AddedDrive) -> Result<ConfigDrive, RunError>;
     /// Format `drive` vfat.
@@ -74,7 +74,7 @@ impl GenericSteps for RealSteps<'_> {
         Ok(deploy::reread_partition_table(self.target)?)
     }
 
-    fn esp(&self) -> Result<(), RunError> {
+    fn esp(&self) -> Result<Option<u16>, RunError> {
         esp_step(self.target)
     }
 
@@ -115,8 +115,9 @@ impl GenericSteps for RealSteps<'_> {
 
 /// Run the `Generic` steps. A failed add that may have left the entry on the disk,
 /// and any failure after it, discards the drive ([`discard_entry_for`]) and
-/// returns the failure as a [`RunError::ConfigDriveStep`].
-pub(crate) fn deploy_generic(steps: &impl GenericSteps) -> Result<(), RunError> {
+/// returns the failure as a [`RunError::ConfigDriveStep`]. On success returns the
+/// disk's UEFI boot entry number, when one was registered.
+pub(crate) fn deploy_generic(steps: &impl GenericSteps) -> Result<Option<u16>, RunError> {
     let added = match steps.add() {
         Ok(added) => added,
         Err(e) => {
@@ -128,20 +129,26 @@ pub(crate) fn deploy_generic(steps: &impl GenericSteps) -> Result<(), RunError> 
             return Err(in_step(DriveStep::Flush)(e.into()));
         }
     };
-    let Err(failure) = fill_config_drive(steps, &added) else {
-        return Ok(());
+    let failure = match fill_config_drive(steps, &added) {
+        Ok(boot_entry) => return Ok(boot_entry),
+        Err(failure) => failure,
     };
     steps.discard(&added, discard_entry_for(&failure));
     Err(failure)
 }
 
 /// The steps after the add: re-read, the ESP step, then find, format and fill the drive (§9.5 steps 3-5).
-fn fill_config_drive(steps: &impl GenericSteps, added: &AddedDrive) -> Result<(), RunError> {
+fn fill_config_drive(
+    steps: &impl GenericSteps,
+    added: &AddedDrive,
+) -> Result<Option<u16>, RunError> {
     steps.reread().map_err(in_step(DriveStep::Reread))?;
-    steps.esp().map_err(in_step(DriveStep::Esp))?;
+    let boot_entry = steps.esp().map_err(in_step(DriveStep::Esp))?;
     let drive = steps.find(added).map_err(in_step(DriveStep::Find))?;
     steps.format(&drive).map_err(in_step(DriveStep::Format))?;
-    steps.inject(&drive).map_err(in_step(DriveStep::Inject))
+    steps.inject(&drive).map_err(in_step(DriveStep::Inject))?;
+
+    Ok(boot_entry)
 }
 
 /// Tag a failure with the step it happened in.
@@ -282,8 +289,9 @@ mod tests {
         fn reread(&self) -> Result<(), RunError> {
             self.run(DriveStep::Reread)
         }
-        fn esp(&self) -> Result<(), RunError> {
-            self.run(DriveStep::Esp)
+        fn esp(&self) -> Result<Option<u16>, RunError> {
+            self.run(DriveStep::Esp)?;
+            Ok(Some(GENERIC_BOOT_ENTRY))
         }
         fn find(&self, added: &AddedDrive) -> Result<ConfigDrive, RunError> {
             self.run(DriveStep::Find)?;
@@ -341,11 +349,15 @@ mod tests {
 
     const ALL_STEPS: [&str; 6] = ["Add", "Reread", "Esp", "Find", "Format", "Inject"];
 
+    /// The boot entry number the fake ESP step registers.
+    const GENERIC_BOOT_ENTRY: u16 = 0x0006;
+
     #[test]
     fn a_deploy_without_a_failure_runs_every_step_and_discards_nothing() {
         let steps = FakeSteps::new(AddOutcome::Added, None);
-        deploy_generic(&steps).unwrap();
+        let boot_entry = deploy_generic(&steps).unwrap();
         assert_eq!(steps.calls(), ALL_STEPS);
+        assert_eq!(boot_entry, Some(GENERIC_BOOT_ENTRY));
     }
 
     #[test]

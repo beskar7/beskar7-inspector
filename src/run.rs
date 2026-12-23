@@ -33,6 +33,9 @@
 //! zero the user-data buffer                             drop(user_data)
 //! POST the provisioned-complete callback (202)          client::provisioned
 //! reboot(2)                                             deploy::reboot_now
+//!   or, with beskar7.handoff=power-off (v5.2):
+//!   set BootNext to the disk's Boot#### (a failure is   efiboot::set_boot_next
+//!   logged, not fatal), then power off                  deploy::power_off_now
 //! ```
 //!
 //! With `beskar7.mode=clean` (v4.4 §9.3) the run brings up the network, wipes
@@ -71,7 +74,7 @@ use zeroize::Zeroizing;
 
 use crate::clean::{self, CleanError};
 use crate::client::{CallbackClient, ClientError};
-use crate::cmdline::{BootMode, BootParams, CmdlineError, ImageLayout};
+use crate::cmdline::{BootMode, BootParams, CmdlineError, Handoff, ImageLayout};
 use crate::config_drive::ConfigDriveError;
 use crate::deploy::{self, DeployError, OemArtifacts, Part};
 use crate::efiboot::{self, BootEntry, EfiBootError};
@@ -266,13 +269,14 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
 fn log_probe_summary(report: &InspectionReport) {
     log::info!(
         target: TARGET_INSPECT,
-        "{} {}: {} CPUs, {} memory modules, {} disks, {} NICs, {} boot",
+        "{} {}: {} CPUs, {} memory modules, {} disks, {} NICs, {} PCI functions, {} boot",
         report.manufacturer,
         report.model,
         report.cpus.len(),
         report.memory.len(),
         report.disks.len(),
         report.nics.len(),
+        report.pci_devices.len(),
         report.boot_mode_detected
     );
     for nic in &report.nics {
@@ -312,8 +316,14 @@ trait Host {
     fn fetch_bootstrap(&self) -> Result<Vec<u8>, ClientError>;
     fn fetch_network_data(&self) -> Result<Option<Vec<u8>>, ClientError>;
     fn provision_failed(&self, reason: &'static str) -> Result<(), ClientError>;
-    fn deploy(&self, target: &TargetDisk, artifacts: &OemArtifacts<'_>) -> Result<(), RunError>;
+    /// Returns the disk's UEFI boot entry number, when one was registered.
+    fn deploy(
+        &self,
+        target: &TargetDisk,
+        artifacts: &OemArtifacts<'_>,
+    ) -> Result<Option<u16>, RunError>;
     fn provisioned(&self) -> Result<(), ClientError>;
+    fn set_boot_next(&self, number: u16) -> Result<(), EfiBootError>;
     fn reboot(&self) -> DeployError;
     fn power_off(&self) -> DeployError;
     fn sleep(&self, d: Duration);
@@ -339,11 +349,18 @@ impl Host for LiveHost<'_> {
     fn provision_failed(&self, reason: &'static str) -> Result<(), ClientError> {
         self.client.provision_failed(reason)
     }
-    fn deploy(&self, target: &TargetDisk, artifacts: &OemArtifacts<'_>) -> Result<(), RunError> {
+    fn deploy(
+        &self,
+        target: &TargetDisk,
+        artifacts: &OemArtifacts<'_>,
+    ) -> Result<Option<u16>, RunError> {
         run_deploy_steps(target, self.params, artifacts)
     }
     fn provisioned(&self) -> Result<(), ClientError> {
         self.client.provisioned()
+    }
+    fn set_boot_next(&self, number: u16) -> Result<(), EfiBootError> {
+        efiboot::set_boot_next(number)
     }
     fn reboot(&self) -> DeployError {
         deploy::reboot_now()
@@ -369,7 +386,8 @@ fn fail_before_report(params: &BootParams, dry_run: bool, e: RunError) -> Result
 }
 
 /// The run after the probe: an inspect run posts the report and powers off, a
-/// provisioning run posts the report and, unless `dry_run`, deploys and reboots.
+/// provisioning run posts the report and, unless `dry_run`, deploys and hands off
+/// ([`hand_off`]).
 fn after_probe(
     params: &BootParams,
     dry_run: bool,
@@ -439,11 +457,14 @@ fn after_probe(
 
     // The destructive deploy steps. A failure is reported to the controller
     // before the existing abort/halt, like a missing disk above.
-    if let Err(e) = host.deploy(&target, &artifacts) {
-        return Err(report_provision_failure(e, |reason| {
-            host.provision_failed(reason)
-        }));
-    }
+    let boot_entry = match host.deploy(&target, &artifacts) {
+        Ok(boot_entry) => boot_entry,
+        Err(e) => {
+            return Err(report_provision_failure(e, |reason| {
+                host.provision_failed(reason)
+            }))
+        }
+    };
 
     // Zero the join secret and the network data before handing control to the firmware (§9.1 step 6).
     // The provisioned callback below carries no secret, so it is safe to fire
@@ -460,8 +481,45 @@ fn after_probe(
     host.provisioned()?;
     log::info!(target: TARGET_CALLBACK, "provisioned callback accepted");
 
-    log::info!(target: TARGET_BOOT, "provisioned, rebooting into the target OS");
-    Err(RunError::Deploy(host.reboot()))
+    hand_off(params.handoff, boot_entry, host)
+}
+
+/// The §9.1 step 7 handoff after a `2xx` on `/provisioned`: reboot, or with
+/// [`Handoff::PowerOff`] (v5.2) set `BootNext` to the disk's entry and power off, so
+/// the controller starts the first boot. Returns only when the reboot or power-off fails.
+fn hand_off(handoff: Handoff, boot_entry: Option<u16>, host: &impl Host) -> Result<(), RunError> {
+    if handoff == Handoff::Reboot {
+        log::info!(target: TARGET_BOOT, "provisioned, rebooting into the target OS");
+        return Err(RunError::Deploy(host.reboot()));
+    }
+
+    set_boot_next(boot_entry, host);
+    log::info!(
+        target: TARGET_BOOT,
+        "provisioned, powering off for the controller to start the target OS"
+    );
+    Err(RunError::Deploy(host.power_off()))
+}
+
+/// Point `BootNext` at the disk's entry. A failure is only logged: the entry in
+/// `BootOrder` and the controller's `/boot` refusal still bring the host to the disk.
+fn set_boot_next(boot_entry: Option<u16>, host: &impl Host) {
+    let Some(number) = boot_entry else {
+        log::info!(target: TARGET_ESP, "no UEFI boot entry for the disk, BootNext not set");
+        return;
+    };
+    let Err(e) = host.set_boot_next(number) else {
+        log::info!(target: TARGET_ESP, "BootNext set to Boot{number:04X}");
+        return;
+    };
+
+    let cause = std::error::Error::source(&e)
+        .map(|s| format!(": {s}"))
+        .unwrap_or_default();
+    log::warn!(
+        target: TARGET_ESP,
+        "warning: BootNext not set to Boot{number:04X} ({e}{cause}); powering off anyway"
+    );
 }
 
 /// The cleaning run (v4.4 §9.3): wipe every eligible disk, report, power off.
@@ -608,13 +666,14 @@ fn report_provision_failure(
 /// step 5). With `beskar7.layout=generic` the config drive replaces `COS_OEM`
 /// (v5 §9.5): it is added right after the write and discarded if a later step
 /// fails ([`generic_deploy::deploy_generic`]). The ESP step runs first so that its failure leaves no join secret on
-/// the disk. Returns the first failing step's [`RunError`]; the caller reports it
-/// through [`report_provision_failure`].
+/// the disk. Returns the disk's UEFI boot entry number when one was registered, or
+/// the first failing step's [`RunError`]; the caller reports it through
+/// [`report_provision_failure`].
 fn run_deploy_steps(
     target: &crate::target_disk::TargetDisk,
     params: &BootParams,
     artifacts: &OemArtifacts<'_>,
-) -> Result<(), RunError> {
+) -> Result<Option<u16>, RunError> {
     deploy::write_image(
         target,
         &params.target,
@@ -624,11 +683,11 @@ fn run_deploy_steps(
     let ImageLayout::Generic { hostname } = &params.layout else {
         log::info!(target: TARGET_DEPLOY, "re-reading the partition table of {}", target.dev_path());
         deploy::reread_partition_table(target)?;
-        esp_step(target)?;
+        let boot_entry = esp_step(target)?;
         let oem_partition = oem::find_oem_partition(target)?;
         log::info!(target: TARGET_DEPLOY, "writing the host config to COS_OEM");
         deploy::inject_oem_config(&oem_partition, artifacts)?;
-        return Ok(());
+        return Ok(boot_entry);
     };
 
     // Generic (v5 §9.5): the config drive takes COS_OEM's place. It is added before
@@ -641,8 +700,9 @@ fn run_deploy_steps(
 }
 
 /// The ESP boot entry step shared by both layouts: it runs before any join secret
-/// is written, so its failure leaves none on the disk.
-pub(crate) fn esp_step(target: &crate::target_disk::TargetDisk) -> Result<(), RunError> {
+/// is written, so its failure leaves none on the disk. Returns the boot entry
+/// number, or `None` when no entry was registered.
+pub(crate) fn esp_step(target: &crate::target_disk::TargetDisk) -> Result<Option<u16>, RunError> {
     esp_boot_entry_step(
         std::path::Path::new(crate::probe::system::EFI_SYSFS_PATH).exists(),
         || esp::find_esp_partition(target),
@@ -672,22 +732,22 @@ pub(crate) fn esp_step(target: &crate::target_disk::TargetDisk) -> Result<(), Ru
 /// `register` (check its loader, write the boot entry) so the skip policy is
 /// unit-tested. On a legacy BIOS boot (`efi` false) there is no NVRAM to write, and
 /// an image with no GPT or no ESP ([`EspError::is_absent`]) has nothing to point
-/// an entry at: both log and skip. A GPT read error is returned (hard failure), as
-/// is whatever `register` returns.
+/// an entry at: both log and skip with `None`. A GPT read error is returned (hard
+/// failure), as is whatever `register` returns.
 fn esp_boot_entry_step(
     efi: bool,
     find: impl FnOnce() -> Result<EspPartition, EspError>,
-    register: impl FnOnce(&EspPartition) -> Result<(), RunError>,
-) -> Result<(), RunError> {
+    register: impl FnOnce(&EspPartition) -> Result<Option<u16>, RunError>,
+) -> Result<Option<u16>, RunError> {
     if !efi {
         log::info!(target: TARGET_ESP, "legacy BIOS boot, skipping the UEFI boot entry");
-        return Ok(());
+        return Ok(None);
     }
     match find() {
         Ok(esp) => register(&esp),
         Err(e) if e.is_absent() => {
             log::info!(target: TARGET_ESP, "{e}, skipping the UEFI boot entry");
-            Ok(())
+            Ok(None)
         }
         Err(e) => Err(e.into()),
     }
@@ -704,14 +764,21 @@ fn esp_boot_entry_step(
 ///     in setup, NVRAM full, …) — is logged and the deploy carries on. The
 ///     `startup.nsh` fallback and the firmware's removable-media fallback can
 ///     still boot the disk, so the host is never worse off than without the entry.
+///
+/// Returns the entry number, or `None` when `ensure` left no entry in place.
 fn register_boot_entry(
     esp: &EspPartition,
     verify: impl FnOnce(&EspPartition) -> Result<(), DeployError>,
     ensure: impl FnOnce(&EspPartition) -> Result<BootEntry, EfiBootError>,
-) -> Result<(), RunError> {
+) -> Result<Option<u16>, RunError> {
     verify(esp)?;
-    log::info!(target: TARGET_ESP, "{}", boot_entry_line(&ensure(esp), esp));
-    Ok(())
+    let entry = ensure(esp);
+    log::info!(target: TARGET_ESP, "{}", boot_entry_line(&entry, esp));
+
+    Ok(match entry {
+        Ok(entry) => Some(entry.number),
+        Err(e) => e.entry_number(),
+    })
 }
 
 /// The console line for [`register_boot_entry`]'s outcome, e.g. `UEFI boot entry
@@ -737,10 +804,16 @@ fn boot_entry_line(result: &Result<BootEntry, EfiBootError>, esp: &EspPartition)
             let cause = std::error::Error::source(e)
                 .map(|s| format!(": {s}"))
                 .unwrap_or_default();
+            let dev = esp.dev_path();
+            if let Some(number) = e.entry_number() {
+                return format!(
+                    "warning: UEFI boot entry Boot{number:04X} in place for {dev}, but BootOrder \
+                     not updated ({e}{cause})"
+                );
+            }
             format!(
                 "warning: UEFI boot entry not registered ({e}{cause}); leaving the firmware's \
-                 removable-media fallback to boot {}",
-                esp.dev_path()
+                 removable-media fallback to boot {dev}"
             )
         }
     }
@@ -1335,7 +1408,7 @@ mod tests {
             || panic!("legacy boot must not read the GPT"),
             |_| panic!("legacy boot must not register an entry"),
         );
-        assert!(got.is_ok());
+        assert_eq!(got.unwrap(), None);
     }
 
     #[test]
@@ -1349,7 +1422,7 @@ mod tests {
                 || Err(absent),
                 |_| panic!("no ESP, nothing to register"),
             );
-            assert!(got.is_ok(), "an absent ESP is a skip");
+            assert_eq!(got.unwrap(), None, "an absent ESP is a skip");
         }
     }
 
@@ -1409,8 +1482,38 @@ mod tests {
             EfiBootError::BadBootOrder,
         ] {
             let got = register_boot_entry(&located_esp(), |_| Ok(()), |_| Err(e));
-            assert!(got.is_ok(), "an NVRAM failure is not a deploy failure");
+            assert_eq!(
+                got.unwrap(),
+                None,
+                "an NVRAM failure is not a deploy failure"
+            );
         }
+    }
+
+    #[test]
+    fn a_registered_entry_returns_its_number() {
+        let got = register_boot_entry(
+            &located_esp(),
+            |_| Ok(()),
+            |_| Ok(boot_entry(efiboot::Outcome::Reused)),
+        );
+        assert_eq!(got.unwrap(), Some(6));
+    }
+
+    #[test]
+    fn a_refused_boot_order_still_returns_the_entry_for_boot_next() {
+        let refused = || EfiBootError::WriteBootOrder {
+            number: 6,
+            source: std::io::Error::from_raw_os_error(nix::libc::EIO),
+        };
+        let got = register_boot_entry(&located_esp(), |_| Ok(()), |_| Err(refused()));
+        assert_eq!(got.unwrap(), Some(6));
+
+        let line = boot_entry_line(&Err(refused()), &located_esp());
+        assert!(
+            line.starts_with("warning: UEFI boot entry Boot0006 in place for /dev/sda1"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -1464,16 +1567,17 @@ mod tests {
     #[test]
     fn esp_step_registers_a_located_esp() {
         let mut seen = None;
-        esp_boot_entry_step(
+        let got = esp_boot_entry_step(
             true,
             || Ok(located_esp()),
             |esp| {
                 seen = Some(esp.kname.clone());
-                Ok(())
+                Ok(Some(6))
             },
         )
         .unwrap();
         assert_eq!(seen.as_deref(), Some("sda1"));
+        assert_eq!(got, Some(6));
     }
 
     // --- a missing target disk is reported, not left to time out -------------
@@ -1499,19 +1603,27 @@ mod tests {
         ProvisionFailed,
         Deploy,
         Provisioned,
+        SetBootNext(u16),
         Reboot,
         PowerOff,
     }
 
+    /// The boot entry number the fake deploy registers.
+    const DISK_BOOT_ENTRY: u16 = 0x0006;
+
     /// Each report try costs this much on the fake clock, like the client's own retries.
     const REPORT_TRY: Duration = Duration::from_secs(8);
 
-    /// A [`Host`] that records every call, succeeds at all of them, and answers the
-    /// report from `report_results` (then `Ok`). Its clock only moves on report tries
-    /// and sleeps.
+    /// A [`Host`] that records every call and answers the report from
+    /// `report_results` (then `Ok`). The deploy registers [`DISK_BOOT_ENTRY`] unless
+    /// `boot_entry` says otherwise, and `BootNext` and `/provisioned` succeed unless
+    /// told to fail. Its clock only moves on report tries and sleeps.
     struct FakeHost {
         calls: RefCell<Vec<Call>>,
         report_results: RefCell<VecDeque<Result<(), ClientError>>>,
+        boot_entry: Option<u16>,
+        boot_next_fails: bool,
+        provisioned_fails: bool,
         start: Instant,
         elapsed: Cell<Duration>,
     }
@@ -1521,6 +1633,9 @@ mod tests {
             FakeHost {
                 calls: RefCell::new(Vec::new()),
                 report_results: RefCell::new(report_results.into()),
+                boot_entry: Some(DISK_BOOT_ENTRY),
+                boot_next_fails: false,
+                provisioned_fails: false,
                 start: Instant::now(),
                 elapsed: Cell::new(Duration::ZERO),
             }
@@ -1560,12 +1675,22 @@ mod tests {
             self.record(Call::ProvisionFailed);
             Ok(())
         }
-        fn deploy(&self, _: &TargetDisk, _: &OemArtifacts<'_>) -> Result<(), RunError> {
+        fn deploy(&self, _: &TargetDisk, _: &OemArtifacts<'_>) -> Result<Option<u16>, RunError> {
             self.record(Call::Deploy);
-            Ok(())
+            Ok(self.boot_entry)
         }
         fn provisioned(&self) -> Result<(), ClientError> {
             self.record(Call::Provisioned);
+            if self.provisioned_fails {
+                return Err(ClientError::Http(401));
+            }
+            Ok(())
+        }
+        fn set_boot_next(&self, number: u16) -> Result<(), EfiBootError> {
+            self.record(Call::SetBootNext(number));
+            if self.boot_next_fails {
+                return Err(EfiBootError::Mount(nix::errno::Errno::ENODEV));
+            }
             Ok(())
         }
         fn reboot(&self) -> DeployError {
@@ -1650,6 +1775,71 @@ mod tests {
                 Call::Reboot,
             ]
         );
+    }
+
+    /// The calls of a provisioning run up to and including `/provisioned`.
+    const PROVISION_CALLS: [Call; 5] = [
+        Call::SubmitReport,
+        Call::FetchBootstrap,
+        Call::FetchNetworkData,
+        Call::Deploy,
+        Call::Provisioned,
+    ];
+
+    /// The power-off handoff cmdline parameter.
+    const HANDOFF_POWER_OFF: &str = "beskar7.handoff=power-off";
+
+    #[test]
+    fn a_power_off_handoff_sets_boot_next_and_powers_off_instead_of_rebooting() {
+        let host = FakeHost::new(vec![]);
+        let result = after_probe(&params("", HANDOFF_POWER_OFF), false, probed(), &host);
+        assert!(matches!(
+            result,
+            Err(RunError::Deploy(DeployError::Reboot(_)))
+        ));
+        let mut want = PROVISION_CALLS.to_vec();
+        want.extend([Call::SetBootNext(DISK_BOOT_ENTRY), Call::PowerOff]);
+        assert_eq!(host.calls(), want);
+    }
+
+    #[test]
+    fn a_failed_boot_next_write_still_powers_off() {
+        let host = FakeHost {
+            boot_next_fails: true,
+            ..FakeHost::new(vec![])
+        };
+        after_probe(&params("", HANDOFF_POWER_OFF), false, probed(), &host).unwrap_err();
+        let mut want = PROVISION_CALLS.to_vec();
+        want.extend([Call::SetBootNext(DISK_BOOT_ENTRY), Call::PowerOff]);
+        assert_eq!(host.calls(), want);
+    }
+
+    #[test]
+    fn without_a_disk_boot_entry_the_handoff_powers_off_without_boot_next() {
+        let host = FakeHost {
+            boot_entry: None,
+            ..FakeHost::new(vec![])
+        };
+        after_probe(&params("", HANDOFF_POWER_OFF), false, probed(), &host).unwrap_err();
+        let mut want = PROVISION_CALLS.to_vec();
+        want.push(Call::PowerOff);
+        assert_eq!(host.calls(), want);
+    }
+
+    #[test]
+    fn a_failed_provisioned_report_parks_without_boot_next_or_power_off() {
+        for extra in ["", HANDOFF_POWER_OFF] {
+            let host = FakeHost {
+                provisioned_fails: true,
+                ..FakeHost::new(vec![])
+            };
+            let result = after_probe(&params("", extra), false, probed(), &host);
+            assert!(
+                matches!(result, Err(RunError::Client(ClientError::Http(401)))),
+                "{extra}: {result:?}"
+            );
+            assert_eq!(host.calls(), PROVISION_CALLS, "{extra}");
+        }
     }
 
     #[test]

@@ -18,7 +18,8 @@
 The inspector is the ramdisk that [Beskar7](https://github.com/beskar7/beskar7), a Cluster API infrastructure
 provider for bare-metal hosts, PXE-boots on each server. It's one static Rust binary that runs as the initramfs
 `/init`. It probes the hardware, reports to the Beskar7 controller, then writes the target OS image to disk and
-reboots into it. There's no shell, busybox or external tool: every probe and disk write happens inside the binary.
+reboots into it, or powers off so Beskar7 can start it. There's no shell, busybox or external tool: every probe and
+disk write happens inside the binary.
 
 ## Getting started
 

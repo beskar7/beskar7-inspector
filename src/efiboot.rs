@@ -26,6 +26,10 @@
 //!      keeps the priority it had; when it didn't come first, the controller's
 //!      one-time network-boot override already handles reprovisioning.
 //!
+//! After a `2xx` on `/provisioned` with `beskar7.handoff=power-off` (contract v5.2),
+//! [`set_boot_next`] points `BootNext` at that entry, so the first power-on the
+//! controller sends boots the disk once even when PXE leads `BootOrder`.
+//!
 //! ## Writing variables
 //! An `efivarfs` file holds the 4-byte attributes followed by the value, and a
 //! write must hand both to the kernel in **one** `write(2)`. A variable the kernel
@@ -52,6 +56,8 @@ use crate::esp::{EspPartition, GptEsp};
 
 /// Where the kernel exposes `efivarfs` (the directory exists when booted via UEFI).
 const EFIVARFS_MOUNT: &str = "/sys/firmware/efi/efivars";
+/// The variable that names the one entry to boot on the next start only.
+const BOOT_NEXT: &str = "BootNext";
 /// `EFI_GLOBAL_VARIABLE`, the vendor GUID of `Boot####` and `BootOrder`.
 const EFI_GLOBAL_GUID: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 /// `NON_VOLATILE | BOOTSERVICE_ACCESS | RUNTIME_ACCESS`: the attributes every boot
@@ -127,12 +133,31 @@ pub enum EfiBootError {
         #[source]
         source: io::Error,
     },
+    /// The disk's `Boot####` is in place, but the firmware refused the new `BootOrder`.
+    #[error("writing UEFI variable BootOrder for Boot{number:04X}")]
+    WriteBootOrder {
+        /// The disk's `Boot####` number, still usable for `BootNext`.
+        number: u16,
+        /// The underlying write error.
+        #[source]
+        source: io::Error,
+    },
     /// `BootOrder` is not a whole number of 16-bit entries.
     #[error("the UEFI BootOrder variable is malformed")]
     BadBootOrder,
     /// All 65536 `Boot####` numbers are taken.
     #[error("no free Boot#### number")]
     NoFreeEntry,
+}
+
+impl EfiBootError {
+    /// The disk's `Boot####` number, when the entry is in place despite the error.
+    pub fn entry_number(&self) -> Option<u16> {
+        match self {
+            EfiBootError::WriteBootOrder { number, .. } => Some(*number),
+            _ => None,
+        }
+    }
 }
 
 /// How the boot entry was obtained.
@@ -278,6 +303,28 @@ pub fn ensure_disk_boot_entry(esp: &EspPartition) -> Result<BootEntry, EfiBootEr
     )
 }
 
+/// Set `BootNext` to `Boot<number>` (contract v5.2 §9.1 step 7). Mounts `efivarfs`
+/// first; the caller only calls this for an entry [`ensure_disk_boot_entry`] put in place.
+pub fn set_boot_next(number: u16) -> Result<(), EfiBootError> {
+    mount_efivarfs()?;
+    set_boot_next_in(
+        &EfivarFs {
+            dir: PathBuf::from(EFIVARFS_MOUNT),
+        },
+        number,
+    )
+}
+
+/// Write `BootNext` (one little-endian `u16`) to any [`VarStore`].
+fn set_boot_next_in(store: &impl VarStore, number: u16) -> Result<(), EfiBootError> {
+    store
+        .write(BOOT_NEXT, &number.to_le_bytes())
+        .map_err(|source| EfiBootError::WriteVar {
+            name: BOOT_NEXT.into(),
+            source,
+        })
+}
+
 /// Mount `efivarfs` at [`EFIVARFS_MOUNT`] (`nodev,nosuid,noexec`). `EBUSY` means it
 /// is already mounted.
 fn mount_efivarfs() -> Result<(), EfiBootError> {
@@ -339,10 +386,7 @@ fn ensure_in(store: &impl VarStore, gpt: &GptEsp) -> Result<BootEntry, EfiBootEr
     if boot_order != previous_order {
         store
             .write("BootOrder", &encode_boot_order(&boot_order))
-            .map_err(|source| EfiBootError::WriteVar {
-                name: "BootOrder".into(),
-                source,
-            })?;
+            .map_err(|source| EfiBootError::WriteBootOrder { number, source })?;
     }
 
     Ok(BootEntry {
@@ -1214,18 +1258,51 @@ mod tests {
             matches!(&err, EfiBootError::WriteVar { name, .. } if name == "Boot0001"),
             "got {err:?}"
         );
+        assert_eq!(err.entry_number(), None);
         assert_eq!(vars.get("BootOrder").unwrap(), order(&[0]));
     }
 
     #[test]
-    fn a_refused_boot_order_write_is_an_error() {
+    fn a_refused_boot_order_write_is_an_error_that_keeps_the_entry_number() {
         let vars = MemVars {
             fail_write: Some("BootOrder"),
+            ..MemVars::with(&[
+                ("Boot0000", option(1, "UEFI PXEv4", &pxe_path())),
+                ("BootOrder", order(&[0])),
+            ])
+        };
+
+        // The first run creates Boot0001, the second one reuses it.
+        for run in ["created", "reused"] {
+            let err = ensure_in(&vars, &esp()).unwrap_err();
+            assert!(
+                matches!(&err, EfiBootError::WriteBootOrder { .. }),
+                "{run}: {err:?}"
+            );
+            assert_eq!(err.entry_number(), Some(1), "{run}");
+        }
+        assert_eq!(*vars.writes.borrow(), vec!["Boot0001".to_string()]);
+        assert_eq!(vars.get("BootOrder").unwrap(), order(&[0]));
+    }
+
+    #[test]
+    fn boot_next_names_the_disk_entry() {
+        let vars = MemVars::with(&[("BootOrder", order(&[0, 1]))]);
+        set_boot_next_in(&vars, 0x0006).unwrap();
+        assert_eq!(vars.get(BOOT_NEXT).unwrap(), vec![0x06, 0x00]);
+        assert_eq!(*vars.writes.borrow(), vec![BOOT_NEXT.to_string()]);
+        assert_eq!(vars.get("BootOrder").unwrap(), order(&[0, 1]));
+    }
+
+    #[test]
+    fn a_refused_boot_next_write_is_an_error() {
+        let vars = MemVars {
+            fail_write: Some(BOOT_NEXT),
             ..MemVars::default()
         };
-        let err = ensure_in(&vars, &esp()).unwrap_err();
+        let err = set_boot_next_in(&vars, 1).unwrap_err();
         assert!(
-            matches!(&err, EfiBootError::WriteVar { name, .. } if name == "BootOrder"),
+            matches!(&err, EfiBootError::WriteVar { name, .. } if name == BOOT_NEXT),
             "got {err:?}"
         );
     }

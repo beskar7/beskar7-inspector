@@ -7,7 +7,7 @@
 //! breaks one of the two suites, forcing a coordinated contract bump.
 //! See `docs/inspector-contract.md` §10.
 
-use beskar7_inspector::cmdline::{BootMode, BootParams, ImageLayout};
+use beskar7_inspector::cmdline::{BootMode, BootParams, Handoff, ImageLayout};
 use beskar7_inspector::config_drive::{
     self, BASIC_DATA_TYPE_GUID, CONFIG_DRIVE_ALIGN_BYTES, CONFIG_DRIVE_LABEL,
     CONFIG_DRIVE_MIN_BYTES, MBR_FAT16_LBA_TYPE, META_DATA_FILENAME, NETWORK_CONFIG_FILENAME,
@@ -280,6 +280,23 @@ fn golden_generic_boot_cmdline_parses_as_the_generic_layout() {
         }
     );
     assert_eq!(params.provider_id, "b7://contract-test/host-01");
+}
+
+/// Both claim renders carry the v5.2 power-off handoff; the inspect render has none (§5).
+#[test]
+fn golden_claim_boot_cmdlines_carry_the_power_off_handoff() {
+    for (name, script, want) in [
+        ("boot", GOLDEN_BOOT_CMDLINE, Handoff::PowerOff),
+        ("generic", GOLDEN_GENERIC_BOOT_CMDLINE, Handoff::PowerOff),
+        ("inspect", GOLDEN_INSPECT_BOOT_CMDLINE, Handoff::Reboot),
+    ] {
+        let kernel_line = script
+            .lines()
+            .find(|l| l.trim_start().starts_with("kernel "))
+            .expect("golden boot script has a kernel line");
+        let params = BootParams::parse(kernel_line).expect("golden kernel cmdline parses");
+        assert_eq!(params.handoff, want, "{name}");
+    }
 }
 
 /// The Kairos render still parses to the `COS_OEM` layout (§5: absent means `kairos`).
