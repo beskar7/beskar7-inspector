@@ -58,6 +58,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::logger::{format_bytes, TARGET_DISK};
+use crate::probe::disk::is_hidden;
 use crate::probe::read_trimmed;
 
 /// Kernel whole-block-device directory: one subdirectory per whole disk
@@ -275,8 +276,9 @@ fn select_core(
 }
 
 /// Enumerate whole disks under `block_dir` in stable name order, reading the
-/// attributes [`classify`] needs. Unreadable directories yield no candidates
-/// (degenerate, not fatal).
+/// attributes [`classify`] needs. Hidden paths of a multipath NVMe namespace are left
+/// out ([`is_hidden`]). Unreadable directories yield no candidates (degenerate, not
+/// fatal).
 fn enumerate(block_dir: &Path) -> Vec<Candidate> {
     let Ok(entries) = fs::read_dir(block_dir) else {
         return Vec::new();
@@ -284,6 +286,7 @@ fn enumerate(block_dir: &Path) -> Vec<Candidate> {
     let mut names: Vec<_> = entries
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|kname| !is_hidden(&block_dir.join(kname)))
         .collect();
     names.sort();
     names
@@ -676,6 +679,36 @@ mod tests {
 
         let picked = select_core(s.path(), class.path(), None, 0, &no_ramdisk()).expect("a disk");
         assert_eq!(picked.kname, "nvme0n1");
+    }
+
+    /// A multipath NVMe namespace: the usable disk, and a hidden one that sorts first.
+    fn write_multipath_nvme(root: &Path, gb: u64) {
+        write_disk(root, "nvme0c0n1", gb, false, false);
+        write(root, "nvme0c0n1/hidden", "1\n");
+        write_disk(root, "nvme0n1", gb, false, false);
+        write(root, "nvme0n1/hidden", "0\n");
+    }
+
+    #[test]
+    fn auto_skips_the_hidden_path_of_a_multipath_nvme_namespace() {
+        let s = Scratch::new("auto-multipath");
+        write_multipath_nvme(s.path(), 480);
+        let class = Scratch::new("auto-multipath-class");
+
+        let picked = select_core(s.path(), class.path(), None, 0, &no_ramdisk()).expect("a disk");
+        assert_eq!(picked.kname, "nvme0n1");
+    }
+
+    #[test]
+    fn cleaning_skips_the_hidden_path_of_a_multipath_nvme_namespace() {
+        let s = Scratch::new("clean-multipath");
+        write_multipath_nvme(s.path(), 480);
+
+        let names: Vec<_> = eligible_disks(s.path(), &no_ramdisk())
+            .into_iter()
+            .map(|d| d.kname)
+            .collect();
+        assert_eq!(names, ["nvme0n1"]);
     }
 
     #[test]
