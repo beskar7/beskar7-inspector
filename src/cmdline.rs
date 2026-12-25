@@ -116,7 +116,7 @@ pub struct BootParams {
     /// are the TLS client's responsibility (§8). Non-secret (a public CA cert).
     pub ca: String,
     /// `beskar7.disk` — optional operator override pinning the deployment target
-    /// disk (a `/dev/...` path, a `by-id`/`by-path` symlink, or a bare kernel
+    /// disk (a `/dev/...` path, a `/dev/disk/by-id` or `by-path` link, or a bare kernel
     /// name). When `None`, [`crate::target_disk::select`] auto-selects the
     /// smallest eligible whole disk; when `Some`, that exact device is used (and
     /// the deploy aborts rather than falling back if it is ineligible). Resolution

@@ -10,11 +10,13 @@
 //!
 //! ## Policy (contract §5 `beskar7.disk`, §9.1 step 2)
 //!   * **Pinned** (`beskar7.disk` set): resolve the operator's value — a
-//!     `/dev/...` path (including a `by-id`/`by-path` symlink) or a bare kernel
-//!     name — **once** to its canonical whole-disk kernel name, then use exactly
-//!     that device. Abort (never silently fall back) if it is missing, a
-//!     partition / non-physical node, removable, read-only, backs the running
-//!     system, or is smaller than the floor. A wrong pin fails loudly.
+//!     `/dev/...` path or a bare kernel name — **once** to its canonical
+//!     whole-disk kernel name, then use exactly that device. A `/dev/disk/by-id`
+//!     or `/dev/disk/by-path` link that does not exist, as in the initramfs, is
+//!     resolved from sysfs ([`crate::disk_links`]). Abort (never silently fall
+//!     back) if the device is missing, a partition / non-physical node,
+//!     removable, read-only, backs the running system, or is smaller than the
+//!     floor. A wrong pin fails loudly.
 //!   * **Auto** (`beskar7.disk` absent): the **smallest** eligible whole disk.
 //!     "Smallest" keeps provisioning off an oversized data disk when a modest
 //!     boot disk exists; ties break by kernel-name order for determinism.
@@ -44,9 +46,10 @@
 //! Every decision is a pure function over an injected `/sys/block`-shaped tree
 //! and parsed `/proc/mounts` text ([`select_core`], [`classify`], [`auto_select`],
 //! [`backing_whole_disks`], [`strip_partition_suffix`]). The live entry point
-//! [`select`] only resolves the real paths (and canonicalizes `/dev` symlinks)
-//! and delegates. No real block device is touched here — this module *chooses*;
-//! writing/mounting is the deploy orchestrator's job (§9.1 step 5).
+//! [`select`] only names the real paths and delegates to [`select_on`], which
+//! resolves the pin (canonicalizing `/dev` symlinks) and selects. No real block
+//! device is touched here — this module *chooses*; writing/mounting is the deploy
+//! orchestrator's job (§9.1 step 5).
 //!
 //! ## Secret hygiene (§9)
 //! This module handles no secrets. `beskar7.disk` and device names are non-secret
@@ -57,6 +60,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use crate::disk_links::{self, LinkError};
 use crate::logger::{format_bytes, TARGET_DISK};
 use crate::probe::read_trimmed;
 
@@ -124,6 +128,14 @@ pub enum DiskError {
     PinNotFound {
         /// The operator's `beskar7.disk` value.
         pin: String,
+    },
+    /// The pin is a `/dev/disk/by-*` link that does not name exactly one disk.
+    #[error("pinned disk {pin:?} is not usable: {reason}")]
+    PinLink {
+        /// The operator's `beskar7.disk` value.
+        pin: String,
+        /// What is wrong with the link.
+        reason: LinkError,
     },
     /// The pin resolved to a name with no `/sys/block` entry and no `partition`
     /// marker — not a block device at all.
@@ -206,19 +218,44 @@ impl Candidate {
     }
 }
 
+/// What a selection reads: the sysfs directories, and the disks backing the running system.
+struct HostDisks<'a> {
+    block_dir: &'a Path,
+    class_block_dir: &'a Path,
+    ramdisk: BTreeSet<String>,
+}
+
 /// Select the target disk against the live host (contract §9.1 step 2). `pin` is
 /// the optional `beskar7.disk` value; `min_bytes` is the size floor (pass 0 when
 /// the image size is not yet known — the deploy step additionally caps the write
 /// at the disk's capacity, §8.1).
 pub fn select(pin: Option<&str>, min_bytes: u64) -> Result<TargetDisk, DiskError> {
-    let block = Path::new(SYSFS_BLOCK);
-    let class_block = Path::new(SYSFS_CLASS_BLOCK);
-    let resolved = match pin {
-        Some(p) => Some(resolve_pin_to_kname(p)?),
-        None => None,
+    let block_dir = Path::new(SYSFS_BLOCK);
+    let host = HostDisks {
+        block_dir,
+        class_block_dir: Path::new(SYSFS_CLASS_BLOCK),
+        ramdisk: ramdisk_backing_knames(block_dir),
     };
-    let ramdisk = ramdisk_backing_knames(block);
-    select_core(block, class_block, resolved.as_deref(), min_bytes, &ramdisk)
+    select_on(&host, pin, min_bytes)
+}
+
+/// [`select`] over an injected host: resolve the pin once, then apply the policy to
+/// the disk it names.
+fn select_on(
+    host: &HostDisks<'_>,
+    pin: Option<&str>,
+    min_bytes: u64,
+) -> Result<TargetDisk, DiskError> {
+    let kname = pin
+        .map(|p| resolve_pin_to_kname(p, host.block_dir))
+        .transpose()?;
+    select_core(
+        host.block_dir,
+        host.class_block_dir,
+        kname.as_deref(),
+        min_bytes,
+        &host.ramdisk,
+    )
 }
 
 /// Every eligible whole disk on the live host, for a cleaning run (contract §9.3).
@@ -370,27 +407,35 @@ fn is_partition(class_block_dir: &Path, kname: &str) -> bool {
 
 /// Resolve an operator `beskar7.disk` value to a whole-disk kernel name. A value
 /// containing `/` is treated as a path and canonicalized once (following any
-/// `by-id`/`by-path` symlink), so the name validated is the name written — no
-/// TOCTOU re-lookup (contract §5). A bare value is used as the kernel name
-/// directly. Whole-disk-vs-partition adjudication happens in [`select_core`]
-/// against `/sys`.
-fn resolve_pin_to_kname(pin: &str) -> Result<String, DiskError> {
-    let kname = if pin.contains('/') {
-        let canonical = fs::canonicalize(pin).map_err(|_| DiskError::PinNotFound {
-            pin: pin.to_string(),
-        })?;
-        kname_of_path(&canonical).ok_or(DiskError::PinNotFound {
-            pin: pin.to_string(),
-        })?
-    } else {
-        pin.to_string()
+/// symlink), so the name validated is the name written — no TOCTOU re-lookup
+/// (contract §5). A `/dev/disk/by-*` link that does not exist is looked up in
+/// `block_dir` instead ([`disk_links::resolve`]), also once. A bare value is used
+/// as the kernel name directly. Whole-disk-vs-partition adjudication happens in
+/// [`select_core`] against `/sys`.
+fn resolve_pin_to_kname(pin: &str, block_dir: &Path) -> Result<String, DiskError> {
+    let not_found = || DiskError::PinNotFound {
+        pin: pin.to_string(),
     };
-    if kname.is_empty() {
-        return Err(DiskError::PinNotFound {
+    if !pin.contains('/') {
+        return (!pin.is_empty())
+            .then(|| pin.to_string())
+            .ok_or_else(not_found);
+    }
+    if disk_links::is_link(pin) && !link_exists(Path::new(pin)) {
+        return disk_links::resolve(pin, block_dir).map_err(|reason| DiskError::PinLink {
             pin: pin.to_string(),
+            reason,
         });
     }
-    Ok(kname)
+    fs::canonicalize(pin)
+        .ok()
+        .and_then(|canonical| kname_of_path(&canonical))
+        .ok_or_else(not_found)
+}
+
+/// Whether something is at `path`, a dangling symlink included.
+fn link_exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 /// The final path component of a resolved `/dev/<name>` device node.
@@ -551,6 +596,7 @@ fn strip_partition_suffix(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk_links::testutil::{Nvme, Sata, SysTree};
     use crate::probe::testutil::{write, Scratch};
     use std::os::unix::fs::symlink;
 
@@ -1057,23 +1103,157 @@ Filename				Type		Size	Used	Priority
         let link = s.path().join("by-id-link");
         symlink(&target, &link).unwrap();
 
-        let kname = resolve_pin_to_kname(link.to_str().unwrap()).expect("resolved");
+        let kname = resolve_pin_to_kname(link.to_str().unwrap(), s.path()).expect("resolved");
         assert_eq!(kname, "sdc");
     }
 
     #[test]
     fn resolve_pin_bare_name_is_passed_through() {
-        assert_eq!(resolve_pin_to_kname("nvme0n1").unwrap(), "nvme0n1");
+        let kname = resolve_pin_to_kname("nvme0n1", Path::new(SYSFS_BLOCK)).unwrap();
+        assert_eq!(kname, "nvme0n1");
     }
 
     #[test]
     fn resolve_pin_nonexistent_path_errors() {
-        let err = resolve_pin_to_kname("/dev/disk/by-id/does-not-exist-xyz").unwrap_err();
+        for pin in ["/dev/does-not-exist-xyz", ""] {
+            let err = resolve_pin_to_kname(pin, Path::new(SYSFS_BLOCK)).unwrap_err();
+            assert_eq!(
+                err,
+                DiskError::PinNotFound {
+                    pin: pin.to_string()
+                }
+            );
+        }
+    }
+
+    // --- pins by /dev/disk/by-* link, through the whole selection -------------
+
+    const SATA_PIN: &str = "/dev/disk/by-id/ata-TESTDISK_MODEL-LONGER_THAN_SIXTEEN_SN0001";
+
+    /// A SATA disk `sda` and an NVMe disk `nvme0n1`, both eligible.
+    fn two_disk_host() -> SysTree {
+        let tree = SysTree::new("pin-link");
+        tree.sata(
+            "sda",
+            1,
+            &Sata {
+                model: "TESTDISK MODEL-LONGER THAN SIXTEEN",
+                serial: "SN0001",
+                wwn: Some(0x5000_0000_0000_0001),
+            },
+        );
+        tree.nvme(
+            "nvme0n1",
+            "0000:01:00.0",
+            &Nvme {
+                model: "Test NVMe",
+                serial: "SN0002",
+                nsid: 1,
+                wwid: "eui.0000000000000002",
+            },
+        );
+        tree
+    }
+
+    fn select_in(
+        tree: &SysTree,
+        pin: &str,
+        ramdisk: BTreeSet<String>,
+    ) -> Result<TargetDisk, DiskError> {
+        let host = HostDisks {
+            block_dir: tree.block_dir(),
+            class_block_dir: &tree.root().join("class/block"),
+            ramdisk,
+        };
+        select_on(&host, Some(pin), 0)
+    }
+
+    #[test]
+    fn a_link_pin_selects_the_disk_that_has_the_name() {
+        let tree = two_disk_host();
+        for (pin, want) in [
+            (SATA_PIN, "sda"),
+            ("/dev/disk/by-id/wwn-0x5000000000000001", "sda"),
+            ("/dev/disk/by-path/pci-0000:00:17.0-ata-1", "sda"),
+            ("/dev/disk/by-id/nvme-Test_NVMe_SN0002", "nvme0n1"),
+            ("/dev/disk/by-path/pci-0000:01:00.0-nvme-1", "nvme0n1"),
+        ] {
+            let disk = select_in(&tree, pin, no_ramdisk()).expect(pin);
+            let selected = TargetDisk {
+                kname: want.to_string(),
+                size_bytes: 1_000_000_000_000,
+                dev_number: "8:0".to_string(),
+            };
+            assert_eq!(disk, selected, "{pin}");
+        }
+    }
+
+    #[test]
+    fn a_link_pin_still_faces_the_eligibility_checks() {
+        let ineligible = |reason| {
+            Err(DiskError::PinIneligible {
+                kname: "sda".to_string(),
+                reason,
+            })
+        };
+        let tree = two_disk_host();
+        let ramdisk = BTreeSet::from(["sda".to_string()]);
         assert_eq!(
-            err,
-            DiskError::PinNotFound {
-                pin: "/dev/disk/by-id/does-not-exist-xyz".to_string()
-            }
+            select_in(&tree, SATA_PIN, ramdisk),
+            ineligible(Ineligible::SystemBacking)
+        );
+        for (attr, reason) in [
+            ("ro", Ineligible::ReadOnly),
+            ("removable", Ineligible::Removable),
+        ] {
+            let tree = two_disk_host();
+            fs::write(tree.block_dir().join("sda").join(attr), "1\n").unwrap();
+            assert_eq!(
+                select_in(&tree, SATA_PIN, no_ramdisk()),
+                ineligible(reason),
+                "{attr}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_pin_that_names_no_single_disk_aborts_without_fallback() {
+        let tree = two_disk_host();
+        for (pin, reason) in [
+            ("/dev/disk/by-id/ata-TESTDISK_SN0001", LinkError::NoDisk),
+            (
+                "/dev/disk/by-id/wwn-0x5000000000000001-part1",
+                LinkError::Partition,
+            ),
+            (
+                "/dev/disk/by-uuid/0000-0001-xyz",
+                LinkError::UnsupportedDirectory,
+            ),
+        ] {
+            let refused = Err(DiskError::PinLink {
+                pin: pin.to_string(),
+                reason,
+            });
+            assert_eq!(select_in(&tree, pin, no_ramdisk()), refused);
+        }
+    }
+
+    #[test]
+    fn a_link_pin_two_disks_have_aborts() {
+        // One disk on two paths, or two disks with the same serial.
+        let tree = two_disk_host();
+        let twin = Sata {
+            model: "TESTDISK MODEL-LONGER THAN SIXTEEN",
+            serial: "SN0001",
+            wwn: None,
+        };
+        tree.sata("sdb", 2, &twin);
+        let err = select_in(&tree, SATA_PIN, no_ramdisk()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "pinned disk {SATA_PIN:?} is not usable: more than one disk has this link name: sda, sdb"
+            )
         );
     }
 }

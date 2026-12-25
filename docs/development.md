@@ -32,6 +32,13 @@ the boot infrastructure the controller's iPXE script points at.
 > [tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list,
 > last with inspector v0.7.0.
 
+On a machine with udev, this compares the disk link names the inspector computes with
+the ones udev made. It only reads:
+
+```bash
+cargo test --lib computed_names -- --ignored --nocapture
+```
+
 ## Layout
 
 ```
@@ -42,6 +49,7 @@ src/client.rs       rustls callback client: POST report (202), GET bootstrap
 src/image.rs        digest-pinned streaming target-image fetch
 src/logger.rs       console logger: every active console, one line format
 src/target_disk.rs  target-disk selection
+src/disk_links.rs   resolve a /dev/disk/by-id or by-path pin from sysfs, without udev
 src/clean.rs        clean mode: zero both ends of every eligible disk and partition
 src/esp.rs          locate the EFI System Partition (GPT type GUID) on the target disk
 src/efiboot.rs      register the disk's UEFI boot entry and set BootNext over efivarfs (native efibootmgr)
