@@ -55,7 +55,7 @@ container image accordingly, so you can pull the right one without guessing:
 
 ```bash
 # the contract version your controller speaks: test/contract/VERSION in the beskar7 repo
-docker pull ghcr.io/beskar7/beskar7-inspector:contract-v5.2
+docker pull ghcr.io/beskar7/beskar7-inspector:contract-v5.3
 ```
 
 Images from v0.5.1 on are published under `ghcr.io/beskar7`. Images up to v0.5.0
@@ -66,7 +66,7 @@ air-gapped mirrors). It has no base image and nothing to run, so copy the files 
 of it:
 
 ```bash
-cid=$(docker create ghcr.io/beskar7/beskar7-inspector:contract-v5.2)
+cid=$(docker create ghcr.io/beskar7/beskar7-inspector:contract-v5.3)
 docker cp $cid:/vmlinuz . && docker cp $cid:/initrd.img . && docker rm $cid
 ```
 

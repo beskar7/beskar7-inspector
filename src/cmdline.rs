@@ -91,12 +91,13 @@ pub struct BootParams {
     /// `beskar7.target` — URL of the whole-disk OS image (a Kairos raw image)
     /// the inspector streams onto the target disk. Fetched over plain HTTP; its
     /// integrity is anchored by [`target_digest`](Self::target_digest), not TLS
-    /// (contract §8.1). Non-secret.
+    /// (contract §8.1). An `oci://` reference names a disk image in an OCI
+    /// registry instead (v5.3 §8.3). Non-secret.
     pub target: String,
     /// `beskar7.target-digest` — expected SHA-256 of the bytes at
-    /// [`target`](Self::target), as the raw `sha256:<64-lowercase-hex>` string
-    /// the controller rendered. This is the integrity/authenticity anchor for
-    /// the target image (contract §8.1): the inspector refuses to mount, inject
+    /// [`target`](Self::target), or of the manifest of an `oci://` image, as the
+    /// raw `sha256:<64-lowercase-hex>` string the controller rendered. This is
+    /// the integrity/authenticity anchor for the target image (contract §8.1): the inspector refuses to mount, inject
     /// user-data, or reboot unless the written image hashes to this value. Kept
     /// as the raw string here; format parsing and the constant-length compare are
     /// the image fetcher's responsibility (§8.1), mirroring how

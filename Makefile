@@ -1,4 +1,4 @@
-.PHONY: all image extract clean fmt lint test check test-vm help
+.PHONY: all image extract clean fmt lint test check test-vm test-block-device help
 
 # beskar7-inspector build system.
 #
@@ -20,6 +20,7 @@ help:
 	@echo "  make test      - cargo test (unit + contract)"
 	@echo "  make image     - build vmlinuz + initrd.img into $(BUILD_DIR)/"
 	@echo "  make test-vm   - boot the built image in QEMU (needs qemu-system-x86_64)"
+	@echo "  make test-block-device - write a sparse OCI image to loop devices (needs sudo)"
 	@echo "  make clean     - remove $(BUILD_DIR)/ and the docker image"
 	@echo ""
 	@echo "  IMAGE_NAME=$(IMAGE_NAME)  VERSION=$(VERSION)  BUILD_DIR=$(BUILD_DIR)"
@@ -64,5 +65,9 @@ test-vm: image
 		-m 2048 -nographic -serial mon:stdio \
 		-kernel $(BUILD_DIR)/vmlinuz -initrd $(BUILD_DIR)/initrd.img \
 		-append "console=ttyS0 beskar7.api=$(BESKAR7_API) beskar7.namespace=$(BESKAR7_NAMESPACE) beskar7.host=$(BESKAR7_HOST) beskar7.debug=true"
+
+# Deploys a sparse image to throwaway loop devices, needs sudo.
+test-block-device:
+	scripts/test-block-device.sh
 
 .DEFAULT_GOAL := help
