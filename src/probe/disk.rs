@@ -31,11 +31,20 @@ const BYTES_PER_SECTOR: u64 = 512;
 const BYTES_PER_GB: u64 = 1_000_000_000;
 
 const REMOVABLE_TRUE: &str = "1";
+const HIDDEN_ATTR: &str = "hidden";
+const HIDDEN_TRUE: &str = "1";
 const ROTATIONAL_SSD: &str = "0";
 
 const TYPE_NVME: &str = "NVMe";
 const TYPE_SSD: &str = "SSD";
 const TYPE_HDD: &str = "HDD";
+
+/// Whether the kernel hides this `/sys/block` entry: one path of a multipath NVMe
+/// namespace (`nvme0c0n1` beside `nvme0n1`). It has the namespace's size and a
+/// `device` link but no `/dev` node, so nothing can open it.
+pub(crate) fn is_hidden(disk_dir: &Path) -> bool {
+    read_trimmed(&disk_dir.join(HIDDEN_ATTR)).as_deref() == Some(HIDDEN_TRUE)
+}
 
 /// Collect one [`Disk`] per fixed block device from the live `/sys/block`.
 pub fn collect() -> Vec<Disk> {
@@ -59,7 +68,7 @@ pub(crate) fn collect_from(block_dir: &Path) -> Vec<Disk> {
 }
 
 /// Decode one `/sys/block/<name>` entry, or `None` when it is not a fixed disk
-/// (virtual device, removable media, or no readable size).
+/// (virtual device, hidden path, removable media, or no readable size).
 fn decode(block_dir: &Path, name: &OsStr) -> Option<Disk> {
     let name = name.to_str()?;
     let dev = block_dir.join(name);
@@ -67,6 +76,9 @@ fn decode(block_dir: &Path, name: &OsStr) -> Option<Disk> {
     // Virtual devices (loop, ram, dm-*, md*, zram*) have no backing `device`
     // link; real disks (SATA/SAS via SCSI, NVMe namespaces) always do.
     if !dev.join("device").exists() {
+        return None;
+    }
+    if is_hidden(&dev) {
         return None;
     }
     // Removable media (optical drives, USB sticks) is not fixed host storage.
@@ -177,6 +189,20 @@ mod tests {
         let disks = collect_from(s.path());
         assert_eq!(disks.len(), 1);
         assert_eq!(disks[0].name, "/dev/nvme0n1");
+    }
+
+    #[test]
+    fn a_multipath_nvme_namespace_is_reported_once() {
+        let s = Scratch::new("multipath");
+        for name in ["nvme0c0n1", "nvme0c1n1", "nvme0n1"] {
+            write_nvme(s.path(), name, 1_875_000_000, "Dual Port NVMe", "SER1");
+        }
+        write(s.path(), "nvme0c0n1/hidden", "1\n");
+        write(s.path(), "nvme0c1n1/hidden", "1\n");
+        write(s.path(), "nvme0n1/hidden", "0\n");
+
+        let names: Vec<_> = collect_from(s.path()).into_iter().map(|d| d.name).collect();
+        assert_eq!(names, ["/dev/nvme0n1"]);
     }
 
     #[test]
