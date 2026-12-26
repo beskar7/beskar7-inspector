@@ -77,6 +77,7 @@ use crate::client::{CallbackClient, ClientError};
 use crate::cmdline::{BootMode, BootParams, CmdlineError, Handoff, ImageLayout};
 use crate::config_drive::ConfigDriveError;
 use crate::deploy::{self, DeployError, OemArtifacts, Part};
+use crate::disk_links::LinkError;
 use crate::efiboot::{self, BootEntry, EfiBootError};
 use crate::esp::{self, EspError, EspPartition};
 use crate::generic_deploy::{self, DriveStep, RealSteps};
@@ -882,6 +883,17 @@ fn disk_error_reason(e: &DiskError) -> &'static str {
         DiskError::PinNotBlockDevice { .. } => "pinned target disk is not a block device",
         DiskError::PinNotWholeDisk { .. } => "pinned target disk is a partition",
         DiskError::PinIneligible { .. } => "pinned target disk is ineligible",
+        DiskError::PinLink { reason, .. } => link_error_reason(reason),
+    }
+}
+
+/// The reason for a `/dev/disk/by-*` pin that does not name exactly one disk.
+fn link_error_reason(e: &LinkError) -> &'static str {
+    match e {
+        LinkError::UnsupportedDirectory => "pinned target disk link is not supported",
+        LinkError::Partition => "pinned target disk is a partition",
+        LinkError::NoDisk => "pinned target disk not found",
+        LinkError::SeveralDisks { .. } => "pinned target disk link matches several disks",
     }
 }
 
@@ -2115,6 +2127,10 @@ mod tests {
     #[test]
     fn disk_reasons_name_the_cause_without_device_names() {
         use crate::target_disk::Ineligible;
+        let pin_link = |reason| DiskError::PinLink {
+            pin: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4".into(),
+            reason,
+        };
         let cases = [
             (DiskError::NoEligibleDisk, "no eligible target disk"),
             (
@@ -2141,6 +2157,21 @@ mod tests {
                     reason: Ineligible::Removable,
                 },
                 "pinned target disk is ineligible",
+            ),
+            (
+                pin_link(LinkError::UnsupportedDirectory),
+                "pinned target disk link is not supported",
+            ),
+            (
+                pin_link(LinkError::Partition),
+                "pinned target disk is a partition",
+            ),
+            (pin_link(LinkError::NoDisk), "pinned target disk not found"),
+            (
+                pin_link(LinkError::SeveralDisks {
+                    knames: "sdb, ttyS0".into(),
+                }),
+                "pinned target disk link matches several disks",
             ),
         ];
         for (err, want) in cases {

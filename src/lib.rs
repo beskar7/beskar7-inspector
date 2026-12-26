@@ -13,6 +13,7 @@ pub mod client;
 pub mod cmdline;
 pub mod config_drive;
 pub mod deploy;
+pub mod disk_links;
 pub mod efiboot;
 pub mod esp;
 pub mod generic_deploy;

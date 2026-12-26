@@ -5,8 +5,9 @@ parameters on the kernel cmdline. The inspector then runs two phases:
 
 1. **Enroll & inspect** (always): parse the cmdline, probe hardware from
    firmware truth (SMBIOS/DMI via `/sys/firmware/dmi/tables`, plus `/sys` and
-   `/proc`), select a target disk, and `POST` the report to the controller over
-   verified TLS (success is `202 Accepted`). `--dry-run` stops here.
+   `/proc`), select a target disk ([Pinning the target disk](#pinning-the-target-disk)),
+   and `POST` the report to the controller over verified TLS (success is
+   `202 Accepted`). `--dry-run` stops here.
 2. **Provision** (when bootstrap data is ready): `GET` the CAPI bootstrap
    user-data and the host's network data (if any; a `409` refusal fails the
    host before the disk is touched), stream the digest-pinned whole-disk OS image (a Kairos or cloud raw image)
@@ -129,3 +130,44 @@ digest-pinning trust model, and the disk/`COS_OEM` behavior) is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
 **v5.2** (`CONTRACT_VERSION` in `src/lib.rs`).
+
+## Pinning the target disk
+
+Without a pin the inspector writes to the smallest eligible disk. `beskar7.disk`
+(`Beskar7Machine.spec.targetDisk`) pins one disk. The inspector then uses that disk or
+fails the run. It never falls back to another one. The pin is one of:
+
+- a kernel name, `nvme0n1` or `/dev/nvme0n1`. The kernel hands these out in the order it
+  finds the disks, so on a host with several disks the name can move to another disk.
+- since v0.9.0, a `/dev/disk/by-id/...` or `/dev/disk/by-path/...` link.
+
+The initramfs has no udev, so the links don't exist in it. The inspector computes from
+sysfs the names udev gives each disk, and takes the disk whose name equals the pin
+exactly. Copy the name from `ls -l /dev/disk/by-id /dev/disk/by-path` in an OS running on
+that host. These names work:
+
+| Disk | `/dev/disk/by-id/` | `/dev/disk/by-path/` |
+|---|---|---|
+| NVMe | `nvme-eui.<id>`, `nvme-uuid.<id>`, `nvme-nvme.<id>`, `nvme-<model>_<serial>_<namespace>`, `nvme-<model>_<serial>` (namespace 1 only) | `pci-<address>-nvme-<namespace>` |
+| SATA | `ata-<model>_<serial>`, `wwn-0x<id>`, `scsi-3<id>` | `pci-<address>-ata-<port>.<device>`, `pci-<address>-ata-<port>` (first device on the port only) |
+| SAS, and volumes of a RAID controller | `wwn-0x<id>`, `scsi-3<id>` | `pci-<address>-scsi-0:<channel>:<target>:<lun>`, not behind a SAS HBA (see below) |
+| virtio | `virtio-<serial>` | `pci-<address>`, `virtio-pci-<address>` |
+| virtio SCSI, VMware PVSCSI | `wwn-0x<id>`, `scsi-3<id>` | `pci-<address>-scsi-0:<channel>:<target>:<lun>` |
+
+These fail the run, and no disk is written:
+
+- A name that no disk has. The console lists the names each disk has first, on lines like
+  `beskar7: disk: /dev/sda has the links by-id/wwn-0x...`.
+- A name that more than one disk has: two paths to the same disk, or two disks with the
+  same serial. Use a by-path name, or a by-id name only one of them has.
+- A partition link (`...-part1`).
+- A link in any other directory. `/dev/disk/by-uuid` and `/dev/disk/by-label`, for example,
+  name the disk's content, which the write replaces.
+- A by-id name of another kind: `scsi-0`, `scsi-1`, `scsi-2`, `scsi-8`, `scsi-S`, `usb-`, `mmc-`,
+  `dm-`, `md-`, `lvm-`.
+- A by-path name of a disk behind a SAS HBA or expander (`...-sas-...`), Fibre Channel
+  (`...-fc-...`), iSCSI (`ip-...`) or USB, of an NVMe drive the kernel runs in multipath mode, or of
+  a controller with more than one SCSI host.
+
+A SATA disk behind a SAS HBA has its `ata-` name only if the HBA passes on the drive's
+identification data. If it doesn't, use the `wwn-` name.

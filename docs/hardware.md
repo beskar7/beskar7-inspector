@@ -22,6 +22,9 @@ hardware is absent binds nothing.
 | | FAT (for the image's ESP: the loader check and the `startup.nsh` fallback; the `CIDATA` config drive) | `vfat`, `nls_cp437`, `nls_ascii` |
 | | efivarfs (for the disk's UEFI boot entry) | `efivarfs` |
 
+Which names can pin a disk on each kind of controller is in
+[Pinning the target disk](how-it-works.md#pinning-the-target-disk).
+
 Drivers that need device firmware get it from the image. At build time, every
 firmware file the shipped modules declare is copied into `/lib/firmware`, where
 the kernel loads it directly.
