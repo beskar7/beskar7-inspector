@@ -83,9 +83,10 @@ is **not** a secure erase: the data blocks in between, including the previous
 wipe it lists the disks again. If every disk was wiped it `POST`s
 `/api/v1/cleaned` and powers off. If any disk failed, none was found, or a new
 eligible disk appeared, it `POST`s `/api/v1/clean-failed` and parks, and the
-controller holds the host until the operator acts. It never inspects, fetches
-bootstrap data or writes an image. The wipe only runs as PID 1; `--dry-run`
-lists what it would wipe and touches nothing.
+controller holds the host until the operator acts. The same goes for a multipath
+NVMe drive without a live path: nothing can open it, so its data is still there.
+It never inspects, fetches bootstrap data or writes an image. The wipe only runs
+as PID 1; `--dry-run` lists what it would wipe and touches nothing.
 
 **Inspect mode** (`beskar7.mode=inspect`, since v4.5): to onboard a host before any
 claim, the controller boots the inspector with only the callback parameters. It
