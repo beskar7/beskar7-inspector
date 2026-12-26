@@ -276,6 +276,38 @@ pub(crate) fn eligible_disks(block_dir: &Path, ramdisk: &BTreeSet<String>) -> Ve
         .collect()
 }
 
+/// The `/dev` paths of the disks the kernel knows but nothing can open right now, for a
+/// cleaning run: they hold data that a wipe could not reach.
+pub fn unreachable_disks() -> Vec<String> {
+    unreachable_in(Path::new(SYSFS_BLOCK))
+}
+
+/// Pure core of [`unreachable_disks`]. The kernel adds the usable disk of a multipath NVMe
+/// namespace only once a path is live, so until then only its hidden paths are listed.
+pub(crate) fn unreachable_in(block_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(block_dir) else {
+        return Vec::new();
+    };
+    let disks: BTreeSet<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|kname| is_hidden(&block_dir.join(kname)))
+        .map(|kname| multipath_disk(&kname).unwrap_or(kname))
+        .filter(|kname| {
+            let disk = block_dir.join(kname);
+            !disk.exists() || is_hidden(&disk)
+        })
+        .collect();
+    disks.iter().map(|kname| dev_node(kname)).collect()
+}
+
+/// The usable disk a hidden NVMe path belongs to: `nvme0c1n2` is a path of `nvme0n2`.
+fn multipath_disk(kname: &str) -> Option<String> {
+    let (subsystem, path) = kname.strip_prefix("nvme")?.split_once('c')?;
+    let (_, namespace) = path.split_once('n')?;
+    Some(format!("nvme{subsystem}n{namespace}"))
+}
+
 /// Pure selection over an injected `/sys/block`-shaped `block_dir` and
 /// `/sys/class/block`-shaped `class_block_dir`. `pin` is an already-resolved
 /// whole-disk kernel name (or `None` for auto-select). Separated from [`select`]
@@ -755,6 +787,40 @@ mod tests {
             .map(|d| d.kname)
             .collect();
         assert_eq!(names, ["nvme0n1"]);
+    }
+
+    #[test]
+    fn a_multipath_nvme_namespace_with_a_live_path_is_reachable() {
+        let s = Scratch::new("reachable-multipath");
+        write_multipath_nvme(s.path(), 480);
+        write_disk(s.path(), "sda", 240, false, false);
+
+        assert!(unreachable_in(s.path()).is_empty());
+    }
+
+    #[test]
+    fn a_multipath_nvme_namespace_without_a_live_path_is_unreachable() {
+        let s = Scratch::new("unreachable-multipath");
+        write_disk(s.path(), "sda", 240, false, false);
+        // Two paths of one namespace, neither live: the kernel adds no nvme1n2.
+        for path in ["nvme1c0n2", "nvme1c1n2"] {
+            write_disk(s.path(), path, 480, false, false);
+            write(s.path(), &format!("{path}/hidden"), "1\n");
+        }
+
+        assert_eq!(unreachable_in(s.path()), ["/dev/nvme1n2"]);
+    }
+
+    #[test]
+    fn a_namespace_the_kernel_hides_as_unsupported_is_unreachable() {
+        let s = Scratch::new("unreachable-unsupported");
+        // Without multipath the namespace's only disk is hidden; with it, both are.
+        for disk in ["nvme0n1", "nvme1c0n1", "nvme1n1"] {
+            write_disk(s.path(), disk, 480, false, false);
+            write(s.path(), &format!("{disk}/hidden"), "1\n");
+        }
+
+        assert_eq!(unreachable_in(s.path()), ["/dev/nvme0n1", "/dev/nvme1n1"]);
     }
 
     #[test]

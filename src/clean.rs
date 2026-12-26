@@ -73,8 +73,9 @@ pub enum CleanError {
     /// One or more disks failed; the others were wiped.
     #[error("wiping failed on {}", .0.join("; "))]
     Disks(Vec<String>),
-    /// Eligible disks found after the wipe that were not wiped (late spin-up).
-    #[error("eligible disks not wiped: {}", .0.join(", "))]
+    /// Disks found after the wipe that were not wiped: one that spun up late, or a
+    /// multipath NVMe drive without a live path.
+    #[error("disks not wiped: {}", .0.join(", "))]
     Unwiped(Vec<String>),
 }
 
@@ -84,7 +85,7 @@ impl CleanError {
     pub fn reason(&self) -> String {
         let full = match self {
             CleanError::Disks(failures) => first_of("wiping failed on", failures),
-            CleanError::Unwiped(disks) => first_of("eligible disks not wiped:", disks),
+            CleanError::Unwiped(disks) => first_of("disks not wiped:", disks),
             other => other.to_string(),
         };
         full.chars().take(MAX_REASON_CHARS).collect()
@@ -107,8 +108,13 @@ pub fn wipe_all_disks() -> Result<Vec<String>, CleanError> {
         log::info!(target: TARGET_CLEAN, "wiping {}", disk.dev_path());
         wipe_disk(block, disk)
     })?;
-    // A disk that came up after the settle must not be reported as cleaned (§4.7).
-    let missed = unwiped(&wiped, &target_disk::wipe_candidates());
+    // A disk that came up after the settle, or that nothing could open, must not be
+    // reported as cleaned (§4.7).
+    let missed = unwiped(
+        &wiped,
+        &target_disk::wipe_candidates(),
+        target_disk::unreachable_disks(),
+    );
     if !missed.is_empty() {
         return Err(CleanError::Unwiped(missed));
     }
@@ -138,11 +144,21 @@ pub(crate) fn wipe_disks(
     Ok(disks.iter().map(|d| d.kname.clone()).collect())
 }
 
-/// The `/dev` paths of the disks in `now` that are not in `wiped`.
-pub(crate) fn unwiped(wiped: &[String], now: &[TargetDisk]) -> Vec<String> {
+/// The `/dev` paths of the disks in `now` that are not in `wiped`, and of the
+/// `unreachable` ones.
+pub(crate) fn unwiped(
+    wiped: &[String],
+    now: &[TargetDisk],
+    unreachable: Vec<String>,
+) -> Vec<String> {
     now.iter()
         .filter(|d| !wiped.contains(&d.kname))
         .map(TargetDisk::dev_path)
+        .chain(
+            unreachable
+                .into_iter()
+                .map(|d| format!("{d} (cannot be opened)")),
+        )
         .collect()
 }
 
@@ -519,8 +535,21 @@ mod tests {
     #[test]
     fn a_disk_that_appeared_after_the_wipe_is_unwiped() {
         let wiped = ["sda".to_string()];
-        assert!(unwiped(&wiped, &[disk("sda")]).is_empty());
-        assert_eq!(unwiped(&wiped, &[disk("sda"), disk("sdb")]), ["/dev/sdb"]);
+        assert!(unwiped(&wiped, &[disk("sda")], Vec::new()).is_empty());
+        assert_eq!(
+            unwiped(&wiped, &[disk("sda"), disk("sdb")], Vec::new()),
+            ["/dev/sdb"]
+        );
+    }
+
+    #[test]
+    fn a_disk_nothing_can_open_is_unwiped() {
+        let missed = unwiped(
+            &["sda".to_string()],
+            &[disk("sda")],
+            vec!["/dev/nvme0n1".into()],
+        );
+        assert_eq!(missed, ["/dev/nvme0n1 (cannot be opened)"]);
     }
 
     #[test]
@@ -534,10 +563,7 @@ mod tests {
             "wiping failed on 2 disk(s), first: /dev/sda: open: EBUSY"
         );
         let e = CleanError::Unwiped(vec!["/dev/sdc".into()]);
-        assert_eq!(
-            e.reason(),
-            "eligible disks not wiped: 1 disk(s), first: /dev/sdc"
-        );
+        assert_eq!(e.reason(), "disks not wiped: 1 disk(s), first: /dev/sdc");
         assert_eq!(
             CleanError::NoDisks.reason(),
             "no eligible disk found to wipe"
