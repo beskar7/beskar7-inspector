@@ -24,7 +24,7 @@ name: supply-chain
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release-*']
   pull_request:
   schedule:
     - cron: "17 4 * * 1" # Mondays 04:17 UTC
