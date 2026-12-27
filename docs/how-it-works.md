@@ -28,7 +28,7 @@ parameters on the kernel cmdline. The inspector then runs two phases:
    inspector refuses any other `beskar7.handoff` value before it calls an
    endpoint or touches a disk. Clean and inspect boots ignore the parameter.
 
-   The image can also come from an OCI registry (v5.3), with
+   Since v0.10.0 (v5.3) the image can also come from an OCI registry, with
    `beskar7.target=oci://<registry>/<repository>[:<tag>]` and
    `beskar7.target-digest` set to the digest of its manifest. Such an image
    uses the neutral `rawdisk` media types or KubeSwift's, never a mix. It is
