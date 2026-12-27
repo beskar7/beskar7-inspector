@@ -10,6 +10,7 @@
 //! ## What this module does
 //!   * [`Sha256Digest::parse`] — strict `^sha256:[0-9a-f]{64}$` parse of the
 //!     cmdline value into 32 raw bytes.
+//!   * [`Sha256Digest::of`]: the digest of an in-memory document.
 //!   * [`validate_image_scheme`] — accept only `http://` / `https://`, rejecting
 //!     `file://`, `unix://`, scheme-less paths, etc. (anti-SSRF, §8.1).
 //!   * [`ImageFetcher::fetch_to`] — GET the image (redirects disabled) and
@@ -64,19 +65,17 @@ const READ_BUF_BYTES: usize = 1024 * 1024;
 
 /// TCP connect timeout. Generous: a freshly-PXE-booted host may be on a slow or
 /// congested provisioning network.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Total budget for receiving the image body, starting once response headers
-/// arrive. ureq 3 has no per-read inactivity timeout — `timeout_recv_body` is a
-/// whole-body budget and is explicitly "not restarted for each read" — so the
-/// ureq 2 behaviour (bound a stalled server, never cap a legitimately large
-/// download) cannot be expressed directly.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total budget for receiving an image: the body of an http(s) download, or all
+/// registry requests of an OCI image together. It is not restarted for each read,
+/// so it also caps a slow download that still makes progress.
 ///
 /// Two hours is chosen to be loose enough that it can only ever catch a stall:
 /// DEFAULT_MAX_IMAGE_BYTES is 16 GiB, which this budget covers at roughly
 /// 19 Mbit/s — far below anything a provisioning LAN serving the boot images
 /// should manage. A real transfer finishing slower than that is already broken.
 /// The controller's --deployment-timeout remains the outer backstop.
-const RECV_BODY_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+pub(crate) const RECV_BODY_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// At most one progress line per interval: a serial console is slow.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 const HEADER_CONTENT_LENGTH: &str = "content-length";
@@ -88,8 +87,8 @@ pub enum ImageError {
     /// `beskar7.target-digest` did not match `^sha256:[0-9a-f]{64}$`.
     #[error("beskar7.target-digest is not a valid sha256:<64-lowercase-hex> digest")]
     InvalidDigestFormat,
-    /// `beskar7.target` used a scheme other than `http`/`https`.
-    #[error("beskar7.target must be an http:// or https:// URL")]
+    /// `beskar7.target` used a scheme other than `http`/`https`/`oci`.
+    #[error("beskar7.target must be an http://, https:// or oci:// URL")]
     UnsupportedScheme,
     /// The image server returned a non-success status (including an unfollowed
     /// 3xx, since redirects are disabled).
@@ -121,6 +120,32 @@ pub enum ImageError {
         /// The digest computed over the streamed bytes.
         computed: String,
     },
+    /// `beskar7.target` is not a valid `oci://` reference (§8.3).
+    #[error("beskar7.target is not a valid oci://<registry>/<repository>[:<tag>] reference")]
+    InvalidReference,
+    /// The OCI manifest or config describes something the inspector must not write (§8.3).
+    #[error("unsupported OCI image: {0}")]
+    UnsupportedImage(&'static str),
+    /// The registry did not grant an anonymous pull.
+    #[error("the image registry refused an anonymous pull")]
+    RegistryAuth,
+    /// The registry sent the inspector to an address of the host itself or its link.
+    #[error("the image registry led to a loopback or link-local address")]
+    LocalAddress,
+    /// The registry redirected in a loop or to something that is not an http(s) URL.
+    #[error("the image registry sent a redirect that cannot be followed")]
+    BadRedirect,
+    /// The download of an OCI image ran out of time.
+    #[error("the image download took too long")]
+    DownloadTimeout,
+    /// An OCI blob did not have the size its descriptor declares.
+    #[error("OCI blob size mismatch: expected {expected} bytes, got {got}")]
+    BlobSize {
+        /// The size in the descriptor.
+        expected: u64,
+        /// The bytes received, at most one past `expected`.
+        got: u64,
+    },
 }
 
 /// A parsed SHA-256 digest: the 32 raw bytes behind a `sha256:<hex>` string.
@@ -148,6 +173,11 @@ impl Sha256Digest {
             bytes[i] = (hi << 4) | lo;
         }
         Ok(Sha256Digest(bytes))
+    }
+
+    /// The SHA-256 of `bytes`.
+    pub fn of(bytes: &[u8]) -> Self {
+        Sha256Digest(Sha256::digest(bytes).into())
     }
 }
 
@@ -255,10 +285,11 @@ impl ImageFetcher {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
         let started = Instant::now();
+        let mut progress = Progress::new(total, started);
         let mut sink = ProgressWriter {
             inner: sink,
             written: 0,
-            progress: Progress::new(total, started),
+            progress: &mut progress,
         };
         let written = stream_verify(
             resp.into_body().into_reader(),
@@ -277,14 +308,14 @@ impl ImageFetcher {
 }
 
 /// Throttles image progress lines to one per [`PROGRESS_INTERVAL`].
-struct Progress {
+pub(crate) struct Progress {
     total: Option<u64>,
     started: Instant,
     last: Instant,
 }
 
 impl Progress {
-    fn new(total: Option<u64>, now: Instant) -> Self {
+    pub(crate) fn new(total: Option<u64>, now: Instant) -> Self {
         Self {
             total,
             started: now,
@@ -323,10 +354,11 @@ impl Progress {
 }
 
 /// A sink that logs [`Progress`] as bytes go through it.
-struct ProgressWriter<'a, W: Write> {
-    inner: &'a mut W,
-    written: u64,
-    progress: Progress,
+pub(crate) struct ProgressWriter<'a, W: Write> {
+    pub(crate) inner: &'a mut W,
+    /// Bytes counted so far, including any written before this writer.
+    pub(crate) written: u64,
+    pub(crate) progress: &'a mut Progress,
 }
 
 impl<W: Write> Write for ProgressWriter<'_, W> {
@@ -539,10 +571,11 @@ mod tests {
     #[test]
     fn progress_writer_passes_every_byte_through() {
         let mut inner = Vec::new();
+        let mut progress = Progress::new(None, Instant::now());
         let mut w = ProgressWriter {
             inner: &mut inner,
             written: 0,
-            progress: Progress::new(None, Instant::now()),
+            progress: &mut progress,
         };
         w.write_all(b"abc").unwrap();
         w.write_all(b"def").unwrap();

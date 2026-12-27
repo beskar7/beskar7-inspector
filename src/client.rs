@@ -472,7 +472,7 @@ fn read_capped(
 /// Timeout) and 429 (Too Many Requests) plus all 5xx are transient; every other
 /// 4xx (401/403/404/413/400) is terminal — retrying an auth or schema rejection
 /// only wastes the token's short lifetime.
-fn is_transient(status: u16) -> bool {
+pub(crate) fn is_transient(status: u16) -> bool {
     matches!(status, 408 | 429) || (500..=599).contains(&status)
 }
 
