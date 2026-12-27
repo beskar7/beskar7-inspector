@@ -31,9 +31,9 @@ the kernel loads it directly.
 
 The image has been boot-tested on QEMU's emulated NVMe, AHCI, PIIX, PVSCSI and
 MegaRAID controllers and its igb, e1000e, e1000, vmxnet3 and virtio NICs. On physical
-hardware only `i40e` (Intel X710) and NVMe have run, on the server in Beskar7's
-[tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list, with
-inspector v0.7.0. The other drivers are the kernel's upstream drivers and have
+hardware only `i40e` (Intel 10 GbE) and NVMe have run, on the servers in Beskar7's
+[tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list, which
+names the inspector version each one ran. The other drivers are the kernel's upstream drivers and have
 not been tested on physical hardware by this project, nor has firmware loading
 on a real card.
 

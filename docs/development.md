@@ -29,10 +29,10 @@ the boot infrastructure the controller's iPXE script points at.
 > boots the image, here or in Beskar7: Beskar7's end-to-end jobs use a
 > simulator, `cmd/mock-inspector`, instead. `make test-vm` boots the image in
 > QEMU by hand and stops after cmdline parsing, without a live controller. Full
-> runs (PXE, inspect, write, reboot) are done by hand, in the maintainers' VM lab
-> and on the server in Beskar7's
+> runs (PXE, inspect, write, reboot) are done by hand: in the maintainers' VM lab
+> with release candidates, and on the servers in Beskar7's
 > [tested hardware](https://github.com/beskar7/beskar7/blob/main/docs/hardware-compatibility.md#tested-hardware) list,
-> last with inspector v0.7.0.
+> which names the inspector version each one ran.
 
 On a machine with udev, this compares the disk link names the inspector computes with
 the ones udev made. It only reads:
