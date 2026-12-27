@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  # release-* runs too, so a maintenance release has CI on its exact commit for the release gate.
   push:
-    branches: [main]
+    branches: [main, 'release-*']
   pull_request:
 
 permissions:

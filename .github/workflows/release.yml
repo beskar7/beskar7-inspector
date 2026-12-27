@@ -353,16 +353,20 @@ jobs:
           } > release-notes.md
           cat release-notes.md
 
-      # The generated notes compare against the latest stable release, so an rc
-      # and its final release both list every PR since the previous stable one.
+      # The generated notes compare against the newest stable release below this version, so an rc
+      # and its final release list the same PRs, and a maintenance release starts from its own line.
       - name: Find the previous stable release
         id: prev
         if: ${{ steps.ver.outputs.publish == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          tag="$(gh release view -R "${GITHUB_REPOSITORY}" --json tagName -q .tagName || true)"
-          if [ "$tag" = "${{ steps.ver.outputs.version }}" ]; then tag=""; fi
+          set -euo pipefail
+          own="${VERSION%%-*}"
+          stable="$(gh release list -R "${GITHUB_REPOSITORY}" --exclude-drafts --exclude-pre-releases \
+            --limit 1000 --json tagName -q '.[].tagName | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' || true)"
+          tag="$(printf '%s\n' "$stable" "$own" | sort -Vu | awk -v own="$own" '$0 == own { print prev } { prev = $0 }')"
           echo "Previous stable release: ${tag:-none, GitHub picks the base}"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
