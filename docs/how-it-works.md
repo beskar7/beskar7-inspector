@@ -5,7 +5,8 @@ parameters on the kernel cmdline. The inspector then runs two phases:
 
 1. **Enroll & inspect** (always): parse the cmdline, probe hardware from
    firmware truth (SMBIOS/DMI via `/sys/firmware/dmi/tables`, plus `/sys` and
-   `/proc`), select a target disk ([Pinning the target disk](#pinning-the-target-disk)),
+   `/proc`), select a target disk ([Pinning the target disk](#pinning-the-target-disk),
+   [Describing the target disk](#describing-the-target-disk)),
    and `POST` the report to the controller over verified TLS (success is
    `202 Accepted`). `--dry-run` stops here.
 2. **Provision** (when bootstrap data is ready): `GET` the CAPI bootstrap
@@ -152,7 +153,7 @@ The wire contract (endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior) is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v5.3** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v5.4** (`CONTRACT_VERSION` in `src/lib.rs`).
 
 ## Pinning the target disk
 
@@ -194,3 +195,30 @@ These fail the run, and no disk is written:
 
 A SATA disk behind a SAS HBA has its `ata-` name only if the HBA passes on the drive's
 identification data. If it doesn't, use the `wwn-` name.
+
+## Describing the target disk
+
+Since v0.10.0 (v5.4) the target disk can be described instead of pinned, with
+`Beskar7Machine.spec.hardwareRequirements.targetDisk`. Each field that is set becomes a
+cmdline parameter:
+
+| Parameter | A disk matches when |
+|---|---|
+| `beskar7.disk-min-gb`, `beskar7.disk-max-gb` | its `sizeGB` is within the limits, both included |
+| `beskar7.disk-type` | its `type` is the same: `HDD`, `SSD` or `NVMe` |
+| `beskar7.disk-model` | its whole `model` fits the pattern, case included; `*` stands for any text, or none |
+
+The values are the ones in the report's `disks[]`. `sizeGB` is in decimal GB, rounded down, so
+a "2 TB" disk of 2,000,398,934,016 bytes fits `beskar7.disk-max-gb=2000`. The model is
+percent-encoded on the cmdline (`ACME%20SSD*`).
+
+The inspector takes the smallest eligible disk that meets every parameter given. When none does,
+it sends the report without `targetDisk`, fails the run with `no disk matches the requirements`
+and writes nothing. The console then says what each eligible disk missed:
+
+```
+beskar7: disk: /dev/sda does not match: 240 GB is below the minimum of 400 GB
+```
+
+An invalid value fails the run the same way, with `invalid target disk requirements`. So does
+any of these parameters next to `beskar7.disk`. Clean and inspect boots ignore all four.

@@ -122,7 +122,7 @@ pub enum RunError {
     /// Bringing up the provisioning network (NIC select / DHCP / netlink) failed.
     #[error(transparent)]
     Net(#[from] NetError),
-    /// Selecting the target disk failed (none eligible, or a bad `beskar7.disk`).
+    /// Selecting the target disk failed (none eligible or matching, or a bad pin).
     #[error(transparent)]
     Disk(#[from] DiskError),
     /// Building the callback client or submitting the report failed.
@@ -237,7 +237,7 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
     // enrollment; it is only *required* for Phase 2. min_bytes is 0 here — the
     // image size is unknown until the stream, and deploy caps the write at the
     // disk's capacity (§8.1).
-    let target = target_disk::select(params.disk.as_deref(), 0);
+    let target = target_disk::select(&params.disk, &report.disks, 0);
     match &target {
         Ok(t) => log::info!(
             target: TARGET_DISK,
@@ -879,6 +879,8 @@ fn provision_failure_reason(e: &RunError) -> &'static str {
 fn disk_error_reason(e: &DiskError) -> &'static str {
     match e {
         DiskError::NoEligibleDisk => "no eligible target disk",
+        DiskError::NoMatchingDisk => "no disk matches the requirements",
+        DiskError::InvalidRequirements(_) => "invalid target disk requirements",
         DiskError::PinNotFound { .. } => "pinned target disk not found",
         DiskError::PinNotBlockDevice { .. } => "pinned target disk is not a block device",
         DiskError::PinNotWholeDisk { .. } => "pinned target disk is a partition",
@@ -1868,6 +1870,21 @@ mod tests {
     }
 
     #[test]
+    fn a_run_without_a_matching_disk_reports_then_fails_and_never_asks_for_bootstrap() {
+        let host = FakeHost::new(vec![]);
+        let probed = Probed {
+            target: Err(DiskError::NoMatchingDisk),
+            ..probed()
+        };
+        let result = after_probe(&params("", ""), false, probed, &host);
+        assert!(matches!(
+            result,
+            Err(RunError::Disk(DiskError::NoMatchingDisk))
+        ));
+        assert_eq!(host.calls(), [Call::SubmitReport, Call::ProvisionFailed]);
+    }
+
+    #[test]
     fn a_failed_provisioned_report_parks_without_boot_next_or_power_off() {
         for extra in ["", HANDOFF_POWER_OFF] {
             let host = FakeHost {
@@ -2155,6 +2172,7 @@ mod tests {
 
     #[test]
     fn disk_reasons_name_the_cause_without_device_names() {
+        use crate::disk_requirements::RequirementsError;
         use crate::target_disk::Ineligible;
         let pin_link = |reason| DiskError::PinLink {
             pin: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4".into(),
@@ -2162,6 +2180,14 @@ mod tests {
         };
         let cases = [
             (DiskError::NoEligibleDisk, "no eligible target disk"),
+            (
+                DiskError::NoMatchingDisk,
+                "no disk matches the requirements",
+            ),
+            (
+                DiskError::InvalidRequirements(RequirementsError::WithPin),
+                "invalid target disk requirements",
+            ),
             (
                 DiskError::PinNotFound {
                     pin: "/dev/disk/by-id/wwn-0x5000c500a1b2c3d4".into(),

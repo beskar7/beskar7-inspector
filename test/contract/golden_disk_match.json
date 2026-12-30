@@ -1,0 +1,190 @@
+{
+  "cases": [
+    {
+      "name": "every field matches",
+      "requirement": {"minSizeGB": 400, "maxSizeGB": 2000, "type": "NVMe", "model": "ACME SSD*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "one field of four misses",
+      "requirement": {"minSizeGB": 400, "maxSizeGB": 2000, "type": "SSD", "model": "ACME SSD*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "size equal to the minimum",
+      "requirement": {"minSizeGB": 1920},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "size one below the minimum",
+      "requirement": {"minSizeGB": 1921},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "size equal to the maximum, a 2 TB disk rounded down",
+      "requirement": {"maxSizeGB": 2000},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 2000, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "size one above the maximum",
+      "requirement": {"maxSizeGB": 1919},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "minimum equal to maximum",
+      "requirement": {"minSizeGB": 1920, "maxSizeGB": 1920},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "type matches",
+      "requirement": {"type": "HDD"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "HDD"},
+      "match": true
+    },
+    {
+      "name": "an NVMe disk is not an SSD",
+      "requirement": {"type": "SSD"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "disk without a type",
+      "requirement": {"type": "HDD"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": ""},
+      "match": false
+    },
+    {
+      "name": "whole model without a wildcard",
+      "requirement": {"model": "ACME SSD 9000 1.92TB"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "model prefix without a wildcard",
+      "requirement": {"model": "ACME SSD"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "model case differs",
+      "requirement": {"model": "acme ssd*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "wildcard at the start",
+      "requirement": {"model": "*1.92TB"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "wildcard at the start, text after the match",
+      "requirement": {"model": "*9000"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "wildcards at both ends",
+      "requirement": {"model": "*9000*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "wildcard in the middle",
+      "requirement": {"model": "ACME*1.92TB"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "wildcard matches nothing",
+      "requirement": {"model": "ACME SSD 9000 1.92TB*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "two wildcards in a row",
+      "requirement": {"model": "ACME**TB"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "parts in the wrong order",
+      "requirement": {"model": "*9000*SSD*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "the match must try a later occurrence",
+      "requirement": {"model": "*AB*ABC"},
+      "disk": {"model": "ABABABC", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "parts must not overlap",
+      "requirement": {"model": "ABA*ABA"},
+      "disk": {"model": "ABABA", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "wildcard alone",
+      "requirement": {"model": "*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "wildcard alone, disk without a model",
+      "requirement": {"model": "*"},
+      "disk": {"model": "", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "disk without a model",
+      "requirement": {"model": "ACME*"},
+      "disk": {"model": "", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "question mark is literal",
+      "requirement": {"model": "ACME SSD ?000*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "question mark matches itself",
+      "requirement": {"model": "ACME?"},
+      "disk": {"model": "ACME?", "sizeGB": 1920, "type": "NVMe"},
+      "match": true
+    },
+    {
+      "name": "brackets are literal",
+      "requirement": {"model": "ACME SSD [0-9]*"},
+      "disk": {"model": "ACME SSD 9000 1.92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "dot is literal",
+      "requirement": {"model": "ACME SSD 9000 1.92TB"},
+      "disk": {"model": "ACME SSD 9000 1x92TB", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "backslash does not escape the wildcard",
+      "requirement": {"model": "ACME\\*"},
+      "disk": {"model": "ACME*", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    },
+    {
+      "name": "percent sign is literal once decoded",
+      "requirement": {"model": "ACME%20SSD"},
+      "disk": {"model": "ACME SSD", "sizeGB": 1920, "type": "NVMe"},
+      "match": false
+    }
+  ]
+}

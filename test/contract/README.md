@@ -1,4 +1,4 @@
-# Contract fixtures (vendored, contract `v5.3`)
+# Contract fixtures (vendored, contract `v5.4`)
 
 These files are **byte-copies** of the canonical wire-contract fixtures in the
 [beskar7](https://github.com/beskar7/beskar7) repo
@@ -8,8 +8,8 @@ pins the immutable beskar7 git tag they were taken from.
 
 | File | What it is |
 |---|---|
-| `VERSION` | the one-line contract version marker (`v5.3`); the Rust `CONTRACT_VERSION` must equal its trimmed value |
-| `CONTRACT_REF` | the pinned beskar7 tag (`contract/v5.3`) the copies were taken from, the ref the CI drift job fetches |
+| `VERSION` | the one-line contract version marker (`v5.4`); the Rust `CONTRACT_VERSION` must equal its trimmed value |
+| `CONTRACT_REF` | the pinned beskar7 tag (`contract/v5.4`) the copies were taken from, the ref the CI drift job fetches |
 | `golden_inspection_report.json` | the inspection-report POST body the inspector produces, incl. `pciDevices` (v5.1, §6) |
 | `golden_boot_cmdline.txt` | the byte-exact iPXE `/boot` render, incl. `beskar7.provider-id` (v4.2 deploy-path, §5/§9.1) and `beskar7.handoff=power-off` (v5.2) |
 | `golden_provider_id_artifact.json` | descriptor of the `/oem/beskar7/provider-id` `COS_OEM` artifact the inspector writes (v4.2, §9.1 5.4) |
@@ -18,6 +18,8 @@ pins the immutable beskar7 git tag they were taken from.
 | `golden_generic_boot_cmdline.txt` | the byte-exact iPXE `/boot` render of a `Generic` machine, with `beskar7.layout=generic beskar7.hostname` (v5, §5) and `beskar7.handoff=power-off` (v5.2) |
 | `golden_config_drive_artifact.json` | descriptor of the `CIDATA` config drive the inspector adds for `Generic` (placement, size, types, files, `meta-data`) (v5, §9.5) |
 | `golden_oci_boot_cmdline.txt` | the byte-exact iPXE `/boot` render for an `oci://` image (v5.3, §5/§8.3) |
+| `golden_disk_requirements_boot_cmdline.txt` | the byte-exact iPXE `/boot` render of a machine with all four `beskar7.disk-*` parameters (v5.4, section 5.1) |
+| `golden_disk_match.json` | requirements, disks and whether they match, run by the matchers of both repos (v5.4, section 5.1) |
 
 ## Dual-repo anti-drift (Option D)
 
@@ -32,7 +34,7 @@ and the consumer (the controller) drifting apart. Two mechanisms enforce it:
 
   | Repo | Test | Asserts |
   |---|---|---|
-  | beskar7-inspector | `tests/contract.rs`, `src/{cmdline,client,deploy}.rs` | the report round-trips losslessly and emits the expected aggregates; `beskar7.provider-id` parses from the golden cmdline; the inspect cmdline parses as inspect mode; both claim cmdlines parse to the power-off handoff and the inspect one to none; the `oci://` target parses as a valid reference; the four v4.5 report fields decode and are omitted when unknown; the v5.1 `pciDevices` decode sorted, in their hex forms, with the expected bridge and GPU counts; the `provider-id` artifact is written 0600/root, no trailing newline, matching the golden artifact; the `/network-data` path, cap and statuses match, and the `network-data` artifact is written 0600/root, byte-verbatim; `CONTRACT_VERSION == VERSION.trim()` |
+  | beskar7-inspector | `tests/contract.rs`, `src/{cmdline,client,deploy,disk_requirements}.rs` | the report round-trips losslessly and emits the expected aggregates; `beskar7.provider-id` parses from the golden cmdline; the inspect cmdline parses as inspect mode; both claim cmdlines parse to the power-off handoff and the inspect one to none; the `oci://` target parses as a valid reference; the four `beskar7.disk-*` parameters parse, and the matcher agrees with every case of `golden_disk_match.json`; the four v4.5 report fields decode and are omitted when unknown; the v5.1 `pciDevices` decode sorted, in their hex forms, with the expected bridge and GPU counts; the `provider-id` artifact is written 0600/root, no trailing newline, matching the golden artifact; the `/network-data` path, cap and statuses match, and the `network-data` artifact is written 0600/root, byte-verbatim; `CONTRACT_VERSION == VERSION.trim()` |
   | beskar7 | `controllers/*_contract_test.go` | the same bytes decode into the Go types, round-trip, and the renders match `buildBootIPXEScript`/`providerID()` |
 
 Adopting a new contract version means bumping `CONTRACT_REF` + `VERSION` and
