@@ -20,6 +20,8 @@
 //!   * **Auto** (`beskar7.disk` absent): the **smallest** eligible whole disk.
 //!     "Smallest" keeps provisioning off an oversized data disk when a modest
 //!     boot disk exists; ties break by kernel-name order for determinism.
+//!   * **Matching** (`beskar7.disk-*` set, v5.4 section 5.1): the smallest eligible disk
+//!     whose report entry meets every requirement. No match never falls back to another disk.
 //!
 //! ## Eligibility ([`Ineligible`])
 //! A candidate whole disk is eligible iff it is **physical** (has a backing
@@ -61,9 +63,11 @@ use std::fs;
 use std::path::Path;
 
 use crate::disk_links::{self, LinkError};
+use crate::disk_requirements::{DiskRequirements, RequirementsError};
 use crate::logger::{format_bytes, TARGET_DISK};
 use crate::probe::disk::is_hidden;
 use crate::probe::read_trimmed;
+use crate::report::Disk;
 
 /// Kernel whole-block-device directory: one subdirectory per whole disk
 /// (partitions are nested inside their parent and so never appear here).
@@ -89,6 +93,20 @@ const MAX_SLAVE_DEPTH: u32 = 16;
 
 const REMOVABLE_TRUE: &str = "1";
 const READ_ONLY_TRUE: &str = "1";
+
+/// How the cmdline asks for the target disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DiskChoice {
+    /// Neither a pin nor requirements: the smallest eligible disk.
+    #[default]
+    Smallest,
+    /// `beskar7.disk`: exactly this disk.
+    Pinned(String),
+    /// Valid `beskar7.disk-*`: the smallest eligible disk that meets them.
+    Matching(DiskRequirements),
+    /// Invalid `beskar7.disk-*`: no disk at all.
+    Invalid(RequirementsError),
+}
 
 /// The selected deployment target: a whole block device by kernel name + size.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +182,12 @@ pub enum DiskError {
     /// Auto-selection found no eligible whole disk.
     #[error("no eligible target disk found")]
     NoEligibleDisk,
+    /// No eligible disk meets the `beskar7.disk-*` requirements.
+    #[error("no disk matches the requirements")]
+    NoMatchingDisk,
+    /// The `beskar7.disk-*` requirements are invalid.
+    #[error("invalid target disk requirements: {0}")]
+    InvalidRequirements(RequirementsError),
 }
 
 /// The specific reason a whole disk failed eligibility (contract §9.1 step 2).
@@ -219,37 +243,47 @@ impl Candidate {
     }
 }
 
-/// What a selection reads: the sysfs directories, and the disks backing the running system.
+/// What a selection reads: the sysfs directories, the disks backing the running system, and the report's `disks[]`.
 struct HostDisks<'a> {
     block_dir: &'a Path,
     class_block_dir: &'a Path,
     ramdisk: BTreeSet<String>,
+    reported: &'a [Disk],
 }
 
-/// Select the target disk against the live host (contract §9.1 step 2). `pin` is
-/// the optional `beskar7.disk` value; `min_bytes` is the size floor (pass 0 when
-/// the image size is not yet known — the deploy step additionally caps the write
-/// at the disk's capacity, §8.1).
-pub fn select(pin: Option<&str>, min_bytes: u64) -> Result<TargetDisk, DiskError> {
+/// Select the target disk against the live host (contract §9.1 step 2). `reported` is
+/// the report's `disks[]`, which requirements are matched against; `min_bytes` is the size
+/// floor (pass 0 when the image size is not yet known: the deploy step additionally caps
+/// the write at the disk's capacity, §8.1).
+pub fn select(
+    choice: &DiskChoice,
+    reported: &[Disk],
+    min_bytes: u64,
+) -> Result<TargetDisk, DiskError> {
     let block_dir = Path::new(SYSFS_BLOCK);
     let host = HostDisks {
         block_dir,
         class_block_dir: Path::new(SYSFS_CLASS_BLOCK),
         ramdisk: ramdisk_backing_knames(block_dir),
+        reported,
     };
-    select_on(&host, pin, min_bytes)
+    select_on(&host, choice, min_bytes)
 }
 
-/// [`select`] over an injected host: resolve the pin once, then apply the policy to
-/// the disk it names.
+/// [`select`] over an injected host: resolve a pin once, then apply the policy.
 fn select_on(
     host: &HostDisks<'_>,
-    pin: Option<&str>,
+    choice: &DiskChoice,
     min_bytes: u64,
 ) -> Result<TargetDisk, DiskError> {
-    let kname = pin
-        .map(|p| resolve_pin_to_kname(p, host.block_dir))
-        .transpose()?;
+    let kname = match choice {
+        DiskChoice::Smallest => None,
+        DiskChoice::Pinned(pin) => Some(resolve_pin_to_kname(pin, host.block_dir)?),
+        DiskChoice::Matching(requirements) => {
+            return select_matching(host, requirements, min_bytes)
+        }
+        DiskChoice::Invalid(e) => return Err(DiskError::InvalidRequirements(e.clone())),
+    };
     select_core(
         host.block_dir,
         host.class_block_dir,
@@ -257,6 +291,37 @@ fn select_on(
         min_bytes,
         &host.ramdisk,
     )
+}
+
+/// Smallest eligible disk that meets `requirements`, with the ties of [`auto_select`].
+fn select_matching(
+    host: &HostDisks<'_>,
+    requirements: &DiskRequirements,
+    min_bytes: u64,
+) -> Result<TargetDisk, DiskError> {
+    log::info!(target: TARGET_DISK, "looking for a disk with {requirements}");
+    let candidates = enumerate(host.block_dir);
+    let matching = eligible(&candidates, min_bytes, &host.ramdisk)
+        .filter(|c| meets(c, requirements, host.reported));
+
+    smallest(matching).ok_or(DiskError::NoMatchingDisk)
+}
+
+/// Whether the report entry of `c` meets `requirements`, logging why not.
+fn meets(c: &Candidate, requirements: &DiskRequirements, reported: &[Disk]) -> bool {
+    let name = dev_node(&c.kname);
+    let Some(disk) = reported.iter().find(|d| d.name == name) else {
+        log::warn!(target: TARGET_DISK, "{name} does not match: not in the report");
+        return false;
+    };
+
+    match requirements.check(disk) {
+        Ok(()) => true,
+        Err(mismatch) => {
+            log::info!(target: TARGET_DISK, "{name} does not match: {mismatch}");
+            false
+        }
+    }
 }
 
 /// Every eligible whole disk on the live host, for a cleaning run (contract §9.3).
@@ -405,16 +470,32 @@ fn classify(c: &Candidate, min_bytes: u64, ramdisk: &BTreeSet<String>) -> Result
     Ok(())
 }
 
-/// Smallest eligible whole disk, ties broken by name order (candidates are
-/// pre-sorted, and `min_by_key` keeps the first minimum) for determinism.
+/// Smallest eligible whole disk.
 fn auto_select(
     candidates: &[Candidate],
     min_bytes: u64,
     ramdisk: &BTreeSet<String>,
 ) -> Result<TargetDisk, DiskError> {
+    smallest(eligible(candidates, min_bytes, ramdisk)).ok_or(DiskError::NoEligibleDisk)
+}
+
+/// Smallest disk, ties broken by name order (candidates are pre-sorted, and
+/// `min_by_key` keeps the first minimum) for determinism.
+fn smallest<'a>(candidates: impl Iterator<Item = &'a Candidate>) -> Option<TargetDisk> {
+    candidates
+        .min_by_key(|c| c.size_bytes)
+        .map(Candidate::target)
+}
+
+/// The candidates that pass [`classify`], logging each decision.
+fn eligible<'a>(
+    candidates: &'a [Candidate],
+    min_bytes: u64,
+    ramdisk: &'a BTreeSet<String>,
+) -> impl Iterator<Item = &'a Candidate> {
     candidates
         .iter()
-        .filter(|c| match classify(c, min_bytes, ramdisk) {
+        .filter(move |c| match classify(c, min_bytes, ramdisk) {
             Ok(()) => {
                 log::debug!(
                     target: TARGET_DISK,
@@ -429,9 +510,6 @@ fn auto_select(
                 false
             }
         })
-        .min_by_key(|c| c.size_bytes)
-        .map(Candidate::target)
-        .ok_or(DiskError::NoEligibleDisk)
 }
 
 /// Whether `kname` is a partition: it has no whole-disk `/sys/block` entry but
@@ -860,6 +938,92 @@ mod tests {
         assert_eq!(err, DiskError::NoEligibleDisk);
     }
 
+    /// Select over the report the probe builds from the same tree.
+    fn select_by(s: &Scratch, choice: &DiskChoice) -> Result<TargetDisk, DiskError> {
+        let host = HostDisks {
+            block_dir: s.path(),
+            class_block_dir: s.path(),
+            ramdisk: no_ramdisk(),
+            reported: &crate::probe::disk::collect_from(s.path()),
+        };
+        select_on(&host, choice, 0)
+    }
+
+    fn at_least(min_size_gb: u64) -> DiskChoice {
+        DiskChoice::Matching(DiskRequirements {
+            min_size_gb: Some(min_size_gb),
+            ..DiskRequirements::default()
+        })
+    }
+
+    #[test]
+    fn the_smallest_matching_disk_is_taken_not_the_smallest() {
+        let s = Scratch::new("match-smallest");
+        write_disk(s.path(), "sda", 240, false, false);
+        write_disk(s.path(), "sdb", 4000, false, false);
+        write_disk(s.path(), "sdc", 1920, false, false);
+
+        let smallest = select_by(&s, &DiskChoice::Smallest).expect("a disk");
+        assert_eq!(smallest.kname, "sda");
+
+        let matching = select_by(&s, &at_least(400)).expect("a disk");
+        assert_eq!(matching.kname, "sdc");
+    }
+
+    #[test]
+    fn equal_matching_disks_go_by_name() {
+        let s = Scratch::new("match-tie");
+        write_disk(s.path(), "sdb", 960, false, false);
+        write_disk(s.path(), "sda", 960, false, false);
+
+        let picked = select_by(&s, &at_least(400)).expect("a disk");
+        assert_eq!(picked.kname, "sda");
+    }
+
+    #[test]
+    fn an_ineligible_match_is_not_taken() {
+        let s = Scratch::new("match-ineligible");
+        write_disk(s.path(), "sda", 240, false, false);
+        write_disk(s.path(), "sdb", 960, true, false); // removable
+        write_disk(s.path(), "sdc", 960, false, true); // read-only
+
+        let err = select_by(&s, &at_least(400)).unwrap_err();
+        assert_eq!(err, DiskError::NoMatchingDisk);
+    }
+
+    #[test]
+    fn no_match_never_falls_back() {
+        let s = Scratch::new("match-none");
+        write_disk(s.path(), "sda", 240, false, false);
+
+        let err = select_by(&s, &at_least(400)).unwrap_err();
+        assert_eq!(err, DiskError::NoMatchingDisk);
+    }
+
+    #[test]
+    fn a_disk_missing_from_the_report_does_not_match() {
+        let s = Scratch::new("match-unreported");
+        write_disk(s.path(), "sda", 960, false, false);
+        let host = HostDisks {
+            block_dir: s.path(),
+            class_block_dir: s.path(),
+            ramdisk: no_ramdisk(),
+            reported: &[],
+        };
+
+        let err = select_on(&host, &at_least(400), 0).unwrap_err();
+        assert_eq!(err, DiskError::NoMatchingDisk);
+    }
+
+    #[test]
+    fn invalid_requirements_select_no_disk() {
+        let s = Scratch::new("match-invalid");
+        write_disk(s.path(), "sda", 960, false, false);
+
+        let err = select_by(&s, &DiskChoice::Invalid(RequirementsError::Type)).unwrap_err();
+        assert_eq!(err, DiskError::InvalidRequirements(RequirementsError::Type));
+    }
+
     #[test]
     fn pinned_eligible_disk_is_used_exactly() {
         let s = Scratch::new("pin-ok");
@@ -1263,8 +1427,9 @@ Filename				Type		Size	Used	Priority
             block_dir: tree.block_dir(),
             class_block_dir: &tree.root().join("class/block"),
             ramdisk,
+            reported: &[],
         };
-        select_on(&host, Some(pin), 0)
+        select_on(&host, &DiskChoice::Pinned(pin.to_string()), 0)
     }
 
     #[test]

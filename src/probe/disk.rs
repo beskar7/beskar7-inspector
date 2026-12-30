@@ -35,9 +35,9 @@ const HIDDEN_ATTR: &str = "hidden";
 const HIDDEN_TRUE: &str = "1";
 const ROTATIONAL_SSD: &str = "0";
 
-const TYPE_NVME: &str = "NVMe";
-const TYPE_SSD: &str = "SSD";
-const TYPE_HDD: &str = "HDD";
+pub(crate) const TYPE_NVME: &str = "NVMe";
+pub(crate) const TYPE_SSD: &str = "SSD";
+pub(crate) const TYPE_HDD: &str = "HDD";
 
 /// Whether the kernel hides this `/sys/block` entry: one path of a multipath NVMe
 /// namespace (`nvme0c0n1` beside `nvme0n1`). It has the namespace's size and a

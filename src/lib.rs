@@ -14,6 +14,7 @@ pub mod cmdline;
 pub mod config_drive;
 pub mod deploy;
 pub mod disk_links;
+pub mod disk_requirements;
 pub mod efiboot;
 pub mod esp;
 pub mod generic_deploy;
@@ -39,4 +40,4 @@ pub mod target_disk;
 /// Changing the wire format, auth, endpoints, or cmdline parameters is a
 /// contract version change that must be coordinated across both repos and the
 /// shared golden fixture (see that document's "Versioning and anti-drift").
-pub const CONTRACT_VERSION: &str = "v5.3";
+pub const CONTRACT_VERSION: &str = "v5.4";

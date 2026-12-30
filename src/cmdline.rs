@@ -9,8 +9,10 @@
 
 use std::time::Duration;
 
+use crate::disk_requirements::{RawDiskRequirements, RequirementsError};
 use crate::net::StaticIp;
 use crate::secret::Secret;
+use crate::target_disk::DiskChoice;
 
 /// What the controller booted the inspector for (`beskar7.mode`, contract v4.5 §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,6 +64,9 @@ const LAYOUT_GENERIC: &str = "generic";
 const HOSTNAME_KEY: &str = "beskar7.hostname";
 /// The longest DNS label, which `beskar7.hostname` carries.
 const MAX_HOSTNAME_LEN: usize = 63;
+
+/// The cmdline key that pins the target disk.
+const DISK_KEY: &str = "beskar7.disk";
 
 /// The cmdline key that selects the boot mode.
 const MODE_KEY: &str = "beskar7.mode";
@@ -116,14 +121,10 @@ pub struct BootParams {
     /// TLS certificate. Kept as the raw base64 string; decoding and validation
     /// are the TLS client's responsibility (§8). Non-secret (a public CA cert).
     pub ca: String,
-    /// `beskar7.disk` — optional operator override pinning the deployment target
-    /// disk (a `/dev/...` path, a `/dev/disk/by-id` or `by-path` link, or a bare kernel
-    /// name). When `None`, [`crate::target_disk::select`] auto-selects the
-    /// smallest eligible whole disk; when `Some`, that exact device is used (and
-    /// the deploy aborts rather than falling back if it is ineligible). Resolution
-    /// and eligibility are `target_disk`'s responsibility (contract §5 / §9.1
-    /// step 2). Non-secret.
-    pub disk: Option<String>,
+    /// How to choose the target disk: the `beskar7.disk` pin, the v5.4 `beskar7.disk-*`
+    /// requirements, or neither. Invalid requirements are kept here instead of failing the
+    /// parse, since the report must still go out (section 5.1). Non-secret.
+    pub disk: DiskChoice,
     /// `BOOTIF` — the provisioning NIC's MAC, in the pxelinux/iPXE
     /// `01-aa-bb-cc-dd-ee-ff` form (a `01` hardware-type prefix + the MAC of the
     /// interface that PXE-booted). Used by [`crate::net`] to pick which NIC to
@@ -216,7 +217,9 @@ impl BootParams {
         let mut target_digest = None;
         let mut provider_id = None;
         let mut ca = None;
-        let mut disk = None;
+        let mut pin = None;
+        let mut pin_given = false;
+        let mut disk_requirements = RawDiskRequirements::default();
         let mut bootif = None;
         let mut ip = None;
         let mut timeout = None;
@@ -240,6 +243,12 @@ impl BootParams {
                 if param == HANDOFF_KEY {
                     handoff.set("");
                 }
+                if param == DISK_KEY {
+                    pin_given = true;
+                }
+                if let Some(slot) = disk_requirements.slot(param) {
+                    slot.set("");
+                }
                 continue;
             };
             match key {
@@ -251,7 +260,10 @@ impl BootParams {
                 "beskar7.target-digest" => target_digest = non_empty(value),
                 "beskar7.provider-id" => provider_id = non_empty(value),
                 "beskar7.ca" => ca = non_empty(value),
-                "beskar7.disk" => disk = non_empty(value),
+                DISK_KEY => {
+                    pin_given = true;
+                    pin = non_empty(value);
+                }
                 // The pxelinux/iPXE netboot convention (not a beskar7.* key).
                 "BOOTIF" => bootif = non_empty(value),
                 "beskar7.ip" => ip = non_empty(value),
@@ -266,7 +278,11 @@ impl BootParams {
                 LAYOUT_KEY => layout.set(value),
                 HOSTNAME_KEY => hostname.set(value),
                 HANDOFF_KEY => handoff.set(value),
-                _ => {}
+                _ => {
+                    if let Some(slot) = disk_requirements.slot(key) {
+                        slot.set(value);
+                    }
+                }
             }
         }
 
@@ -282,7 +298,9 @@ impl BootParams {
             target = Some(String::new());
             target_digest = Some(String::new());
             provider_id = Some(String::new());
-            disk = None;
+            pin = None;
+            pin_given = false;
+            disk_requirements = RawDiskRequirements::default();
             ip = None;
             layout = SingleValue::default();
             handoff = SingleValue::default();
@@ -292,6 +310,12 @@ impl BootParams {
         }
         let layout = parse_layout(layout.value, hostname)?;
         let handoff = parse_handoff(handoff)?;
+        let disk = match disk_requirements.parse() {
+            Ok(None) => pin.map_or(DiskChoice::Smallest, DiskChoice::Pinned),
+            Ok(Some(_)) if pin_given => DiskChoice::Invalid(RequirementsError::WithPin),
+            Ok(Some(requirements)) => DiskChoice::Matching(requirements),
+            Err(e) => DiskChoice::Invalid(e),
+        };
         let ip = ip
             .map(|v| StaticIp::parse(&v).ok_or(CmdlineError::InvalidStaticIp))
             .transpose()?;
@@ -341,14 +365,14 @@ impl BootParams {
 /// conflict is refused only where the key is used, since a boot ignores the
 /// parameters it does not need (§5).
 #[derive(Debug, Default)]
-struct SingleValue<'a> {
-    value: Option<&'a str>,
-    conflict: bool,
+pub(crate) struct SingleValue<'a> {
+    pub(crate) value: Option<&'a str>,
+    pub(crate) conflict: bool,
 }
 
 impl<'a> SingleValue<'a> {
     /// Record `value`, noting a conflict when it differs from an earlier one.
-    fn set(&mut self, value: &'a str) {
+    pub(crate) fn set(&mut self, value: &'a str) {
         match self.value {
             Some(earlier) if earlier != value => self.conflict = true,
             _ => self.value = Some(value),
@@ -421,6 +445,7 @@ fn non_empty(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk_requirements::DiskRequirements;
 
     // A valid digest literal (the SHA-256 of the empty input) reused across the
     // success-path fixtures; the parser stores it verbatim, so any well-formed
@@ -492,7 +517,7 @@ mod tests {
         assert!(p.target.is_empty());
         assert!(p.target_digest.is_empty());
         assert!(p.provider_id.is_empty());
-        assert_eq!(p.disk, None);
+        assert_eq!(p.disk, DiskChoice::Smallest);
         assert_eq!(p.ip, None);
     }
 
@@ -508,7 +533,7 @@ mod tests {
         assert!(p.target.is_empty());
         assert!(p.target_digest.is_empty());
         assert!(p.provider_id.is_empty());
-        assert_eq!(p.disk, None);
+        assert_eq!(p.disk, DiskChoice::Smallest);
         assert_eq!(p.ip, None);
     }
 
@@ -600,15 +625,18 @@ mod tests {
     }
 
     #[test]
-    fn optional_disk_is_none_when_absent_and_some_when_set() {
+    fn optional_disk_is_the_smallest_when_absent_and_pinned_when_set() {
         // Absent in the minimal cmdline.
         let p = BootParams::parse(&minimal()).expect("valid");
-        assert_eq!(p.disk, None);
+        assert_eq!(p.disk, DiskChoice::Smallest);
 
         // Present (a by-id path) is captured verbatim; resolution is target_disk's job.
         let pinned = format!("{} beskar7.disk=/dev/disk/by-id/nvme-FOO", minimal());
         let p = BootParams::parse(&pinned).expect("valid");
-        assert_eq!(p.disk.as_deref(), Some("/dev/disk/by-id/nvme-FOO"));
+        assert_eq!(
+            p.disk,
+            DiskChoice::Pinned("/dev/disk/by-id/nvme-FOO".into())
+        );
     }
 
     #[test]
@@ -642,7 +670,100 @@ mod tests {
     fn empty_disk_value_is_treated_as_absent() {
         let line = format!("{} beskar7.disk=", minimal());
         let p = BootParams::parse(&line).expect("valid");
-        assert_eq!(p.disk, None);
+        assert_eq!(p.disk, DiskChoice::Smallest);
+    }
+
+    /// The disk choice of a provisioning boot with `extra` parameters.
+    fn disk_choice(extra: &str) -> DiskChoice {
+        BootParams::parse(&format!("{} {extra}", minimal()))
+            .expect("the parse goes on")
+            .disk
+    }
+
+    #[test]
+    fn disk_requirements_are_parsed() {
+        let all = "beskar7.disk-min-gb=400 beskar7.disk-max-gb=2000 \
+                   beskar7.disk-type=NVMe beskar7.disk-model=ACME%20SSD*";
+        let want = DiskRequirements {
+            min_size_gb: Some(400),
+            max_size_gb: Some(2000),
+            disk_type: Some("NVMe"),
+            model: Some("ACME SSD*".into()),
+        };
+        assert_eq!(disk_choice(all), DiskChoice::Matching(want));
+
+        let twice = "beskar7.disk-type=SSD beskar7.disk-type=SSD";
+        let want = DiskRequirements {
+            disk_type: Some("SSD"),
+            ..DiskRequirements::default()
+        };
+        assert_eq!(disk_choice(twice), DiskChoice::Matching(want));
+    }
+
+    #[test]
+    fn invalid_disk_requirements_do_not_fail_the_parse() {
+        for (extra, want) in [
+            (
+                "beskar7.disk-min-gb=0",
+                RequirementsError::Size("beskar7.disk-min-gb"),
+            ),
+            (
+                "beskar7.disk-min-gb=400 beskar7.disk-type=nvme",
+                RequirementsError::Type,
+            ),
+            ("beskar7.disk-model=", RequirementsError::Model),
+        ] {
+            assert_eq!(disk_choice(extra), DiskChoice::Invalid(want), "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_bare_disk_requirement_is_invalid() {
+        assert_eq!(
+            disk_choice("beskar7.disk-model"),
+            DiskChoice::Invalid(RequirementsError::Model)
+        );
+    }
+
+    #[test]
+    fn conflicting_disk_requirements_are_invalid() {
+        assert_eq!(
+            disk_choice("beskar7.disk-max-gb=400 beskar7.disk-max-gb=0400"),
+            DiskChoice::Invalid(RequirementsError::Conflict("beskar7.disk-max-gb"))
+        );
+    }
+
+    #[test]
+    fn disk_requirements_with_a_pin_are_invalid() {
+        for pin in ["beskar7.disk=sda", "beskar7.disk=", "beskar7.disk"] {
+            assert_eq!(
+                disk_choice(&format!("{pin} beskar7.disk-type=SSD")),
+                DiskChoice::Invalid(RequirementsError::WithPin),
+                "{pin}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_disk_key_is_ignored() {
+        assert_eq!(disk_choice("beskar7.disk-foo=1"), DiskChoice::Smallest);
+    }
+
+    #[test]
+    fn clean_and_inspect_boots_ignore_disk_requirements() {
+        for mode in ["clean", "inspect"] {
+            for extra in [
+                "beskar7.disk-type=SSD",
+                "beskar7.disk-type=nvme",
+                "beskar7.disk=sda beskar7.disk-type=SSD",
+            ] {
+                assert_eq!(
+                    disk_choice(&format!("{extra} beskar7.mode={mode}")),
+                    DiskChoice::Smallest,
+                    "{mode}: {extra}"
+                );
+            }
+        }
     }
 
     #[test]
