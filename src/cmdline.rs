@@ -65,6 +65,11 @@ const HOSTNAME_KEY: &str = "beskar7.hostname";
 /// The longest DNS label, which `beskar7.hostname` carries.
 const MAX_HOSTNAME_LEN: usize = 63;
 
+/// The cmdline key of the callback CA as a PEM file.
+const CA_KEY: &str = "beskar7.ca";
+/// The cmdline key of the callback CA in its shorter form (v5.5).
+const CA_DER_KEY: &str = "beskar7.ca-der";
+
 /// The cmdline key that pins the target disk.
 const DISK_KEY: &str = "beskar7.disk";
 
@@ -117,10 +122,10 @@ pub struct BootParams {
     /// and non-empty, like [`target_digest`](Self::target_digest); kept as the raw
     /// string here (the deploy step writes the bytes as-is). Non-secret.
     pub provider_id: String,
-    /// `beskar7.ca` — base64-encoded PEM of the CA used to verify the callback's
-    /// TLS certificate. Kept as the raw base64 string; decoding and validation
-    /// are the TLS client's responsibility (§8). Non-secret (a public CA cert).
-    pub ca: String,
+    /// The CA used to verify the callback's TLS certificate, from `beskar7.ca` or
+    /// `beskar7.ca-der`. Kept as the raw value; decoding and validation are the TLS
+    /// client's responsibility (§8). Non-secret (a public CA cert).
+    pub ca: CallbackCa,
     /// How to choose the target disk: the `beskar7.disk` pin, the v5.4 `beskar7.disk-*`
     /// requirements, or neither. Invalid requirements are kept here instead of failing the
     /// parse, since the report must still go out (section 5.1). Non-secret.
@@ -153,6 +158,16 @@ pub struct BootParams {
     pub handoff: Handoff,
 }
 
+/// The callback CA, in the one form the cmdline has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallbackCa {
+    /// `beskar7.ca`: base64 of a PEM file.
+    Pem(String),
+    /// `beskar7.ca-der` (v5.5): base64 of each certificate's DER bytes, separated by
+    /// commas. The controller sends it when the cmdline is too long with a PEM file.
+    Der(String),
+}
+
 /// Errors from parsing the kernel cmdline. Messages never include parameter
 /// *values* (one of which is the bearer token).
 #[derive(Debug, thiserror::Error)]
@@ -161,6 +176,9 @@ pub enum CmdlineError {
     /// parameter *names* are reported.
     #[error("missing or empty required kernel cmdline parameter(s): {0}")]
     MissingRequired(String),
+    /// Both `beskar7.ca` and `beskar7.ca-der` were given (§5, fail closed).
+    #[error("{CA_KEY} and {CA_DER_KEY} are given together")]
+    TwoCaForms,
     /// `beskar7.timeout` was present but not a non-negative integer of seconds.
     #[error("beskar7.timeout is not a valid non-negative integer number of seconds")]
     InvalidTimeout,
@@ -216,7 +234,8 @@ impl BootParams {
         let mut target = None;
         let mut target_digest = None;
         let mut provider_id = None;
-        let mut ca = None;
+        let mut ca_pem = None;
+        let mut ca_der = None;
         let mut pin = None;
         let mut pin_given = false;
         let mut disk_requirements = RawDiskRequirements::default();
@@ -259,7 +278,8 @@ impl BootParams {
                 "beskar7.target" => target = non_empty(value),
                 "beskar7.target-digest" => target_digest = non_empty(value),
                 "beskar7.provider-id" => provider_id = non_empty(value),
-                "beskar7.ca" => ca = non_empty(value),
+                CA_KEY => ca_pem = non_empty(value),
+                CA_DER_KEY => ca_der = non_empty(value),
                 DISK_KEY => {
                     pin_given = true;
                     pin = non_empty(value);
@@ -319,6 +339,11 @@ impl BootParams {
         let ip = ip
             .map(|v| StaticIp::parse(&v).ok_or(CmdlineError::InvalidStaticIp))
             .transpose()?;
+        let ca = match (ca_pem, ca_der) {
+            (Some(_), Some(_)) => return Err(CmdlineError::TwoCaForms),
+            (Some(pem), None) => Some(CallbackCa::Pem(pem)),
+            (None, der) => der.map(CallbackCa::Der),
+        };
 
         let mut missing = Vec::new();
         for (name, present) in [
@@ -329,7 +354,7 @@ impl BootParams {
             ("beskar7.target", target.is_some()),
             ("beskar7.target-digest", target_digest.is_some()),
             ("beskar7.provider-id", provider_id.is_some()),
-            ("beskar7.ca", ca.is_some()),
+            (CA_KEY, ca.is_some()),
         ] {
             if !present {
                 missing.push(name);
@@ -486,7 +511,10 @@ mod tests {
         assert_eq!(p.target, "https://images.example.com/kairos-v3-amd64.raw");
         assert_eq!(p.target_digest, DIGEST);
         assert_eq!(p.provider_id, "b7://tenant-a/node-01");
-        assert_eq!(p.ca, "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg==");
+        assert_eq!(
+            p.ca,
+            CallbackCa::Pem("LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCg==".into())
+        );
         assert_eq!(p.timeout, Some(Duration::from_secs(600)));
         assert!(p.debug);
     }
@@ -667,6 +695,38 @@ mod tests {
     }
 
     #[test]
+    fn the_shorter_ca_takes_the_place_of_the_pem_in_every_mode() {
+        for mode in ["", "beskar7.mode=clean", "beskar7.mode=inspect"] {
+            let line = format!("{} {mode}", minimal())
+                .replace("beskar7.ca=Zm9v", "beskar7.ca-der=Zm9v,YmE=");
+            let p = BootParams::parse(&line).expect("valid");
+            assert_eq!(p.ca, CallbackCa::Der("Zm9v,YmE=".into()), "{mode}");
+        }
+    }
+
+    #[test]
+    fn both_ca_forms_together_are_refused() {
+        for mode in ["", "beskar7.mode=clean", "beskar7.mode=inspect"] {
+            let line = format!("{} beskar7.ca-der=Zm9v {mode}", minimal());
+            assert!(
+                matches!(BootParams::parse(&line), Err(CmdlineError::TwoCaForms)),
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_boot_without_either_ca_form_names_beskar7_ca() {
+        for ca in ["", "beskar7.ca-der=", "beskar7.ca-der", "beskar7.ca="] {
+            let line = minimal().replace("beskar7.ca=Zm9v", ca);
+            match BootParams::parse(&line).unwrap_err() {
+                CmdlineError::MissingRequired(names) => assert_eq!(names, "beskar7.ca", "{ca}"),
+                e => panic!("{ca}: {e:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn empty_disk_value_is_treated_as_absent() {
         let line = format!("{} beskar7.disk=", minimal());
         let p = BootParams::parse(&line).expect("valid");
@@ -784,7 +844,7 @@ mod tests {
             beskar7.provider-id=b7://n/h beskar7.ca=YWJjZGVmZ2hpamts=="
         );
         let p = BootParams::parse(&line).expect("valid");
-        assert_eq!(p.ca, "YWJjZGVmZ2hpamts==");
+        assert_eq!(p.ca, CallbackCa::Pem("YWJjZGVmZ2hpamts==".into()));
     }
 
     #[test]

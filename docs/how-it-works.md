@@ -153,7 +153,7 @@ The wire contract (endpoints, cmdline parameters, the report schema, the
 digest-pinning trust model, and the disk/`COS_OEM` behavior) is specified in
 [`docs/inspector-contract.md`](https://github.com/beskar7/beskar7/blob/main/docs/inspector-contract.md)
 in the beskar7 repo (the **source of truth**). This repo implements contract
-**v5.4** (`CONTRACT_VERSION` in `src/lib.rs`).
+**v5.5** (`CONTRACT_VERSION` in `src/lib.rs`).
 
 ## Pinning the target disk
 
