@@ -2,7 +2,7 @@
 //! bootstrap user-data and the per-host network data (contract §4.2/§4.3/§4.6/§8/§9).
 //!
 //! Seven requests, all `Authorization: Bearer <token>` over TLS verified against
-//! the CA delivered on the cmdline (`beskar7.ca`):
+//! the CA delivered on the cmdline (`beskar7.ca` or `beskar7.ca-der`):
 //!   * `POST {api}/api/v1/inspection/{ns}/{host}` — the §6 report. Success is
 //!     **202 Accepted** (the controller writes status asynchronously); the client
 //!     treats any 2xx as success and retries only *transient* failures.
@@ -49,9 +49,10 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::CertificateDer;
 use rustls::RootCertStore;
 
-use crate::cmdline::BootParams;
+use crate::cmdline::{BootParams, CallbackCa};
 use crate::logger::TARGET_CALLBACK;
 use crate::report::InspectionReport;
 use crate::secret::Secret;
@@ -118,14 +119,14 @@ const REQ_CLEAN_FAILED: &str = "POST /clean-failed";
 /// `ClientError` cannot leak the bearer token or the bootstrap user-data (§9).
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
-    /// `beskar7.ca` was not valid base64.
-    #[error("beskar7.ca is not valid base64")]
+    /// The callback CA was not valid base64.
+    #[error("the callback CA is not valid base64")]
     CaDecode,
     /// `beskar7.ca` decoded but contained no PEM certificate.
-    #[error("beskar7.ca contained no certificate")]
+    #[error("the callback CA contained no certificate")]
     CaEmpty,
-    /// A certificate in `beskar7.ca` could not be parsed / added to the trust store.
-    #[error("beskar7.ca is not a valid PEM certificate")]
+    /// A certificate of the callback CA could not be parsed / added to the trust store.
+    #[error("the callback CA is not a valid certificate")]
     CaInvalid,
     /// The callback returned a non-success, non-retryable HTTP status.
     #[error("callback returned HTTP {0}")]
@@ -609,9 +610,31 @@ fn run_with_retries_clocked<T>(
     Err(ClientError::RetriesExhausted(Box::new(ClientError::Body)))
 }
 
-/// Build a TLS config whose root store trusts *only* the CA in `ca_b64` (a
-/// base64-encoded PEM bundle). No public roots, no platform trust store, no
-/// insecure-skip path (§8).
+/// The certificates of the callback CA, decoded but not validated.
+fn ca_certs(ca: &CallbackCa) -> Result<Vec<CertificateDer<'static>>, ClientError> {
+    use base64::Engine;
+    use rustls::pki_types::pem::PemObject;
+
+    let decode = |value: &str| {
+        base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .map_err(|_| ClientError::CaDecode)
+    };
+    match ca {
+        // PEM parsing lives in rustls-pki-types (re-exported by rustls); rustls-pemfile
+        // is unmaintained (RUSTSEC-2025-0134) and is just a thin wrapper around this.
+        CallbackCa::Pem(value) => CertificateDer::pem_slice_iter(&decode(value)?)
+            .collect::<Result<_, _>>()
+            .map_err(|_| ClientError::CaInvalid),
+        CallbackCa::Der(value) => value
+            .split(',')
+            .map(|cert| decode(cert).map(CertificateDer::from))
+            .collect(),
+    }
+}
+
+/// Build a TLS config whose root store trusts *only* the certificates of `ca`. No
+/// public roots, no platform trust store, no insecure-skip path (§8).
 ///
 /// ureq 3 builds the rustls ClientConfig itself from `RootCerts::Specific`, which
 /// ends in the same `with_root_certificates(store)` call the hand-built config
@@ -624,18 +647,8 @@ fn run_with_retries_clocked<T>(
 /// still fails closed at handshake time, but as an opaque TLS error rather than
 /// a clear CaInvalid at startup. So we parse and validate every cert ourselves
 /// first and keep the precise errors.
-fn tls_config(ca_b64: &str) -> Result<ureq::tls::TlsConfig, ClientError> {
-    use base64::Engine;
-    use rustls::pki_types::{pem::PemObject, CertificateDer};
-
-    let pem = base64::engine::general_purpose::STANDARD
-        .decode(ca_b64.trim())
-        .map_err(|_| ClientError::CaDecode)?;
-    // PEM parsing lives in rustls-pki-types (re-exported by rustls); rustls-pemfile
-    // is unmaintained (RUSTSEC-2025-0134) and is just a thin wrapper around this.
-    let certs = CertificateDer::pem_slice_iter(&pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| ClientError::CaInvalid)?;
+fn tls_config(ca: &CallbackCa) -> Result<ureq::tls::TlsConfig, ClientError> {
+    let certs = ca_certs(ca)?;
     if certs.is_empty() {
         return Err(ClientError::CaEmpty);
     }
@@ -761,6 +774,21 @@ mod tests {
         H8qBMA8GA1UdEwEB/wQFMAMBAf8wBQYDK2VwA0EADY4LA0q3gVXmd5w8RJci0nOh\n\
         utsoc3Hwix3MnSMV0389zry1JGD5pI8DvaI7Gu2HrfPr31Zgi5csUJdqauqjDg==\n\
         -----END CERTIFICATE-----\n";
+
+    /// The v5.5 fixtures: a CA bundle, and the `/boot` render that carries it as DER.
+    const GOLDEN_CALLBACK_CA: &str = include_str!("../test/contract/golden_callback_ca.pem");
+    const GOLDEN_CA_DER_BOOT_CMDLINE: &str =
+        include_str!("../test/contract/golden_ca_der_boot_cmdline.txt");
+
+    fn pem_ca(pem: &str) -> CallbackCa {
+        CallbackCa::Pem(b64(pem.as_bytes()))
+    }
+
+    /// The certificates of a PEM bundle, each as base64 DER.
+    fn der_parts(pem: &str) -> Vec<String> {
+        let certs = ca_certs(&pem_ca(pem)).expect("a PEM bundle");
+        certs.iter().map(|c| b64(c.as_ref())).collect()
+    }
 
     fn b64(bytes: &[u8]) -> String {
         use base64::Engine;
@@ -1076,7 +1104,7 @@ mod tests {
     /// than trusting the two call sites to stay correct.
     #[test]
     fn the_callback_verifies_and_only_the_image_fetch_does_not() {
-        let callback = tls_config(&b64(TEST_CA_PEM.as_bytes())).expect("valid CA");
+        let callback = tls_config(&pem_ca(TEST_CA_PEM)).expect("valid CA");
         assert!(
             !callback.disable_verification(),
             "the controller callback must verify"
@@ -1097,7 +1125,7 @@ mod tests {
     /// which on a host means PID 1 dying at boot.
     #[test]
     fn both_tls_configs_name_the_crypto_provider() {
-        let callback = tls_config(&b64(TEST_CA_PEM.as_bytes())).expect("valid CA");
+        let callback = tls_config(&pem_ca(TEST_CA_PEM)).expect("valid CA");
         assert!(
             callback.unversioned_rustls_crypto_provider().is_some(),
             "the controller callback must name its crypto provider"
@@ -1112,23 +1140,74 @@ mod tests {
 
     #[test]
     fn tls_config_accepts_a_valid_ca() {
-        let cfg = tls_config(&b64(TEST_CA_PEM.as_bytes()));
+        let cfg = tls_config(&pem_ca(TEST_CA_PEM));
         assert!(cfg.is_ok(), "valid CA should build a config: {cfg:?}");
     }
 
     #[test]
     fn tls_config_rejects_non_base64() {
         // '!' is outside the base64 alphabet.
-        assert!(matches!(
-            tls_config("not base64!!!"),
-            Err(ClientError::CaDecode)
-        ));
+        for ca in [
+            CallbackCa::Pem("not base64!!!".into()),
+            CallbackCa::Der("not base64!!!".into()),
+        ] {
+            assert!(
+                matches!(tls_config(&ca), Err(ClientError::CaDecode)),
+                "{ca:?}"
+            );
+        }
     }
 
     #[test]
     fn tls_config_rejects_base64_that_is_not_a_certificate() {
         // Valid base64, but the bytes are not a PEM certificate -> no certs found.
-        let not_a_cert = b64(b"hello, this is plainly not a PEM certificate");
+        let not_a_cert = pem_ca("hello, this is plainly not a PEM certificate");
         assert!(matches!(tls_config(&not_a_cert), Err(ClientError::CaEmpty)));
+    }
+
+    #[test]
+    fn the_golden_shorter_ca_holds_the_certificates_of_the_pem() {
+        let kernel_line = GOLDEN_CA_DER_BOOT_CMDLINE
+            .lines()
+            .find(|l| l.starts_with("kernel "))
+            .expect("a kernel line");
+        let params = BootParams::parse(kernel_line).expect("the golden cmdline parses");
+        assert!(matches!(params.ca, CallbackCa::Der(_)), "{:?}", params.ca);
+
+        let certs = ca_certs(&params.ca).expect("the shorter form decodes");
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs, ca_certs(&pem_ca(GOLDEN_CALLBACK_CA)).unwrap());
+        assert!(CallbackClient::new(&params).is_ok());
+    }
+
+    /// Every part must be exactly one certificate: a part that is dropped silently
+    /// would leave a trust store without a CA the controller sent.
+    #[test]
+    fn a_bad_part_of_the_shorter_ca_is_refused() {
+        let parts = der_parts(GOLDEN_CALLBACK_CA);
+        let (first, second) = (&parts[0], &parts[1]);
+        assert!(tls_config(&CallbackCa::Der(first.clone())).is_ok());
+        assert!(tls_config(&CallbackCa::Der(format!("{first},{second}"))).is_ok());
+
+        let joined = {
+            let certs = ca_certs(&pem_ca(GOLDEN_CALLBACK_CA)).unwrap();
+            b64(&[certs[0].as_ref(), certs[1].as_ref()].concat())
+        };
+        for value in [
+            format!("{first},"),
+            format!(",{first}"),
+            format!("{first},,{second}"),
+            format!("{first},{}", b64(b"not a certificate")),
+            b64(TEST_CA_PEM.as_bytes()), // the PEM form under the wrong key
+            joined,                      // two certificates in one part
+        ] {
+            assert!(
+                matches!(
+                    tls_config(&CallbackCa::Der(value.clone())),
+                    Err(ClientError::CaInvalid)
+                ),
+                "{value}"
+            );
+        }
     }
 }
