@@ -43,10 +43,13 @@
 //! and powers off. It never inspects, fetches bootstrap data or writes an image.
 //!
 //! With `beskar7.mode=inspect` (v4.5 §9.4) the run brings up the network, probes,
-//! posts the report (retrying while the controller is unreachable, within
-//! `beskar7.timeout`) and powers off, also when the network or the report fails.
+//! posts the report and powers off, also when the network or the report fails.
 //! It never calls another endpoint or touches a disk. Everything after the probe
 //! goes through the [`Host`] trait, so the tests can check which calls each mode makes.
+//!
+//! `beskar7.timeout` is one budget for the whole run, counted from the start of
+//! [`run`]: the report, the bootstrap poll and the network data fetch share it
+//! ([`retry_within`], [`poll_bootstrap`]).
 //!
 //! ## Secret hygiene (§9)
 //! The bearer token lives in a [`Secret`](crate::secret::Secret) (redacted in
@@ -95,13 +98,13 @@ use crate::probe;
 use crate::report::InspectionReport;
 use crate::target_disk::{self, DiskError, TargetDisk};
 
-/// How often Phase 2 re-polls `GET /bootstrap` while the bootstrap provider is
-/// still producing the user-data (§9.2).
+/// The wait between two `GET /bootstrap` polls (§9.2), and between two rounds of the
+/// client's retries while the controller is unreachable.
 const POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Default `beskar7.timeout`: the Phase 2 poll budget and the inspect report's
-/// retry budget. 30 minutes, matching the bearer token's order-of-magnitude
-/// lifetime; on expiry the host is re-driven by the controller (fresh nonce/token, §9.2).
-const DEFAULT_POLL_BUDGET: Duration = Duration::from_secs(30 * 60);
+/// Default `beskar7.timeout`. 30 minutes, matching the bearer token's
+/// order-of-magnitude lifetime; on expiry the host is re-driven by the controller
+/// (fresh nonce/token, §9.2).
+const DEFAULT_RUN_BUDGET: Duration = Duration::from_secs(30 * 60);
 
 /// Errors from a full inspector run. Variants carry only non-secret module errors
 /// and fixed strings — never the token, user-data, or cmdline (§9).
@@ -128,7 +131,7 @@ pub enum RunError {
     /// Building the callback client or submitting the report failed.
     #[error(transparent)]
     Client(#[from] ClientError),
-    /// Phase 2 gave up waiting for the bootstrap user-data within the poll budget.
+    /// Phase 2 gave up waiting for the bootstrap user-data within `beskar7.timeout`.
     #[error("timed out waiting for bootstrap data")]
     BootstrapTimeout,
     /// Phase 2 aborted the bootstrap fetch on a non-retryable error (e.g. an
@@ -174,6 +177,9 @@ pub enum RunError {
 /// instead, which powers the host off on success. In inspect mode it runs Phase 1
 /// only and powers the host off ([`after_probe`]).
 pub fn run(dry_run: bool) -> Result<(), RunError> {
+    // Taken first, so driver loading and DHCP count against `beskar7.timeout` too.
+    let started = Instant::now();
+
     if !dry_run {
         mount_pseudo_filesystems()?;
         // Pin all current and future pages so the in-RAM secrets (token,
@@ -261,6 +267,7 @@ pub fn run(dry_run: bool) -> Result<(), RunError> {
     let host = LiveHost {
         params: &params,
         client,
+        started,
     };
     after_probe(&params, dry_run, Probed { report, target }, &host)
 }
@@ -328,13 +335,15 @@ trait Host {
     fn reboot(&self) -> DeployError;
     fn power_off(&self) -> DeployError;
     fn sleep(&self, d: Duration);
-    fn now(&self) -> Instant;
+    /// Time since the start of the run.
+    fn elapsed(&self) -> Duration;
 }
 
 /// The real [`Host`]: the callback client, the disk and the kernel.
 struct LiveHost<'a> {
     params: &'a BootParams,
     client: CallbackClient,
+    started: Instant,
 }
 
 impl Host for LiveHost<'_> {
@@ -372,8 +381,8 @@ impl Host for LiveHost<'_> {
     fn sleep(&self, d: Duration) {
         sleep(d)
     }
-    fn now(&self) -> Instant {
-        Instant::now()
+    fn elapsed(&self) -> Duration {
+        self.started.elapsed()
     }
 }
 
@@ -396,10 +405,11 @@ fn after_probe(
     host: &impl Host,
 ) -> Result<(), RunError> {
     let Probed { report, target } = probed;
+    let budget = params.timeout.unwrap_or(DEFAULT_RUN_BUDGET);
 
     if params.mode == BootMode::Inspect {
-        let budget = params.timeout.unwrap_or(DEFAULT_POLL_BUDGET);
-        let result = submit_inspect_report(host, &report, budget);
+        let result =
+            retry_within(host, budget, || host.submit_report(&report)).map_err(RunError::from);
         match &result {
             Ok(()) => log::info!(target: TARGET_INSPECT, "report accepted"),
             Err(e) => log::error!(target: TARGET_INSPECT, "report not accepted: {e}"),
@@ -408,7 +418,7 @@ fn after_probe(
     }
 
     log::info!(target: TARGET_INSPECT, "sending report");
-    host.submit_report(&report)?;
+    retry_within(host, budget, || host.submit_report(&report))?;
     log::info!(target: TARGET_INSPECT, "report accepted");
 
     if dry_run {
@@ -422,24 +432,19 @@ fn after_probe(
     // controller, which has the report, would otherwise wait out its deployment
     // timeout.
     let target = require_target(target, |reason| host.provision_failed(reason))?;
-    let max_polls = poll_budget_iterations(params.timeout);
     log::info!(
         target: TARGET_BOOTSTRAP,
-        "waiting for bootstrap data (polling every {}s, up to {max_polls} times)",
-        POLL_INTERVAL.as_secs()
+        "waiting for bootstrap data (polling every {}s, {}s left)",
+        POLL_INTERVAL.as_secs(),
+        budget.saturating_sub(host.elapsed()).as_secs()
     );
-    let user_data = Zeroizing::new(poll_bootstrap(
-        max_polls,
-        |d| host.sleep(d),
-        || host.fetch_bootstrap(),
-    )?);
+    let user_data = Zeroizing::new(poll_bootstrap(host, budget)?);
     log::info!(target: TARGET_BOOTSTRAP, "data received");
 
     // Fetched before the disk write, so a refusal never costs a wiped disk (§4.6).
-    let network_data = require_network_data(host.fetch_network_data(), |reason| {
-        host.provision_failed(reason)
-    })?
-    .map(Zeroizing::new);
+    let fetched = retry_within(host, budget, || host.fetch_network_data());
+    let network_data =
+        require_network_data(fetched, |reason| host.provision_failed(reason))?.map(Zeroizing::new);
     match &network_data {
         Some(data) => log::info!(
             target: TARGET_BOOTSTRAP,
@@ -556,19 +561,17 @@ fn run_clean(params: &BootParams, dry_run: bool) -> Result<(), RunError> {
     Err(RunError::Deploy(deploy::power_off_now()))
 }
 
-/// Post the inspect report, starting a new round of the client's retries every
-/// [`POLL_INTERVAL`] while the controller is unreachable, until `budget`
-/// (`beskar7.timeout`) runs out (v4.5 §9.4). Any other failure, such as a `401`,
-/// ends it at once.
-fn submit_inspect_report(
+/// Run `call`, starting a new round of the client's retries every [`POLL_INTERVAL`]
+/// while the controller is unreachable and the run is within `budget`. Any other
+/// result, such as a `401`, ends it at once. A spent budget still allows one round.
+fn retry_within<T>(
     host: &impl Host,
-    report: &InspectionReport,
     budget: Duration,
-) -> Result<(), RunError> {
-    let deadline = host.now() + budget;
+    mut call: impl FnMut() -> Result<T, ClientError>,
+) -> Result<T, ClientError> {
     loop {
-        match host.submit_report(report) {
-            Err(ClientError::RetriesExhausted(last)) if host.now() + POLL_INTERVAL < deadline => {
+        match call() {
+            Err(ClientError::RetriesExhausted(last)) if can_wait(host, budget) => {
                 log::warn!(
                     target: TARGET_CALLBACK,
                     "controller not reachable yet ({last}), next round in {}s",
@@ -576,9 +579,14 @@ fn submit_inspect_report(
                 );
                 host.sleep(POLL_INTERVAL);
             }
-            result => return result.map_err(RunError::from),
+            result => return result,
         }
     }
+}
+
+/// Whether the run is still within `budget` after one more [`POLL_INTERVAL`].
+fn can_wait(host: &impl Host, budget: Duration) -> bool {
+    host.elapsed() + POLL_INTERVAL < budget
 }
 
 /// End an inspect run (v4.5 §9.4): power off on success and on failure, so the
@@ -1034,50 +1042,35 @@ fn mount_one(
     }
 }
 
-/// The production sleeper (isolated so [`poll_bootstrap`] tests inject a no-op).
+/// The production sleeper (isolated so the tests' [`Host`] can fake it).
 fn sleep(d: Duration) {
     std::thread::sleep(d);
 }
 
-/// Number of `GET /bootstrap` poll attempts for a given `beskar7.timeout`: the
-/// budget divided by [`POLL_INTERVAL`], at least one. An unset timeout uses
-/// [`DEFAULT_POLL_BUDGET`].
-fn poll_budget_iterations(timeout: Option<Duration>) -> u32 {
-    let budget = timeout.unwrap_or(DEFAULT_POLL_BUDGET);
-    let polls = budget.as_secs() / POLL_INTERVAL.as_secs().max(1);
-    polls.clamp(1, u32::MAX as u64) as u32
-}
-
-/// Poll `fetch` (a `GET /bootstrap`) until it returns the user-data, a
-/// non-retryable error aborts, or `max_polls` attempts elapse (§9.2). A not-ready
-/// result (`404`/`5xx`/transient) sleeps [`POLL_INTERVAL`] and retries; an auth or
-/// otherwise-fatal result aborts immediately. Pure over the injected `fetch` and
-/// `sleep`, so the poll policy is unit-tested without a network.
-fn poll_bootstrap(
-    max_polls: u32,
-    mut sleep: impl FnMut(Duration),
-    mut fetch: impl FnMut() -> Result<Vec<u8>, ClientError>,
-) -> Result<Vec<u8>, RunError> {
-    for attempt in 0..max_polls {
-        let e = match fetch() {
+/// Poll `GET /bootstrap` until it returns the user-data, a non-retryable error
+/// aborts, or the run's `budget` is spent (§9.2). A not-ready result
+/// (`404`/`5xx`/transient) sleeps [`POLL_INTERVAL`] and retries; an auth or
+/// otherwise-fatal result aborts immediately. A spent budget still allows one poll.
+fn poll_bootstrap(host: &impl Host, budget: Duration) -> Result<Vec<u8>, RunError> {
+    loop {
+        let e = match host.fetch_bootstrap() {
             Ok(data) => return Ok(data),
             Err(e) => e,
         };
         if classify_poll(&e) == PollVerdict::Abort {
             return Err(RunError::BootstrapAborted(e));
         }
-        if attempt + 1 == max_polls {
-            break;
+        if !can_wait(host, budget) {
+            return Err(RunError::BootstrapTimeout);
         }
         log::info!(
             target: TARGET_BOOTSTRAP,
-            "not ready yet ({e}), next try in {}s ({}/{max_polls})",
+            "not ready yet ({e}), next try in {}s ({}s left)",
             POLL_INTERVAL.as_secs(),
-            attempt + 1
+            budget.saturating_sub(host.elapsed()).as_secs()
         );
-        sleep(POLL_INTERVAL);
+        host.sleep(POLL_INTERVAL);
     }
-    Err(RunError::BootstrapTimeout)
 }
 
 /// Whether a failed `GET /bootstrap` means "not ready yet, keep polling" or "stop".
@@ -1136,17 +1129,6 @@ mod tests {
     }
 
     #[test]
-    fn poll_budget_divides_timeout_by_interval() {
-        // 10 min / 5 s = 120 polls.
-        assert_eq!(poll_budget_iterations(Some(Duration::from_secs(600))), 120);
-        // Unset uses the 30-min default: 1800 / 5 = 360.
-        assert_eq!(poll_budget_iterations(None), 360);
-        // A tiny timeout still yields at least one poll.
-        assert_eq!(poll_budget_iterations(Some(Duration::from_secs(1))), 1);
-        assert_eq!(poll_budget_iterations(Some(Duration::from_secs(0))), 1);
-    }
-
-    #[test]
     fn classify_poll_retries_404_and_5xx() {
         assert_eq!(
             classify_poll(&ClientError::Http(404)),
@@ -1185,40 +1167,25 @@ mod tests {
 
     #[test]
     fn poll_returns_data_once_ready() {
-        let calls = Cell::new(0u32);
-        let sleeps = Cell::new(0u32);
-        let out = poll_bootstrap(
-            10,
-            |_| sleeps.set(sleeps.get() + 1),
-            || {
-                let n = calls.get();
-                calls.set(n + 1);
-                if n < 3 {
-                    Err(ClientError::Http(404)) // not ready
-                } else {
-                    Ok(b"#cloud-config\n".to_vec())
-                }
-            },
-        )
-        .expect("eventually ready");
-        assert_eq!(out, b"#cloud-config\n");
-        assert_eq!(calls.get(), 4); // 3 not-ready + 1 ready
-        assert_eq!(sleeps.get(), 3); // one sleep before each retry
+        let host = FakeHost {
+            bootstrap_results: script((0..3).map(|_| Err(ClientError::Http(404)))),
+            ..FakeHost::new(vec![])
+        };
+        let out = poll_bootstrap(&host, DEFAULT_RUN_BUDGET).expect("eventually ready");
+        assert_eq!(out, USER_DATA);
+        assert_eq!(host.calls(), [Call::FetchBootstrap; 4]); // 3 not-ready + 1 ready
+        assert_eq!(host.elapsed(), CALL_TIME * 4 + POLL_INTERVAL * 3);
     }
 
     #[test]
     fn poll_aborts_immediately_on_auth_failure() {
-        let calls = Cell::new(0u32);
-        let out = poll_bootstrap(
-            10,
-            |_| {},
-            || {
-                calls.set(calls.get() + 1);
-                Err(ClientError::Http(401))
-            },
-        );
+        let host = FakeHost {
+            bootstrap_results: script([Err(ClientError::Http(401))]),
+            ..FakeHost::new(vec![])
+        };
+        let out = poll_bootstrap(&host, DEFAULT_RUN_BUDGET);
         assert!(matches!(out, Err(RunError::BootstrapAborted(_))));
-        assert_eq!(calls.get(), 1, "auth failure must not be retried");
+        assert_eq!(host.calls(), [Call::FetchBootstrap]);
     }
 
     #[test]
@@ -1654,20 +1621,33 @@ mod tests {
     /// The boot entry number the fake deploy registers.
     const DISK_BOOT_ENTRY: u16 = 0x0006;
 
-    /// Each report try costs this much on the fake clock, like the client's own retries.
-    const REPORT_TRY: Duration = Duration::from_secs(8);
+    /// Each report, bootstrap and network data call costs this much on the fake clock,
+    /// like the client's own retries.
+    const CALL_TIME: Duration = Duration::from_secs(8);
 
-    /// A [`Host`] that records every call and answers the report from
-    /// `report_results` (then `Ok`). The deploy registers [`DISK_BOOT_ENTRY`] unless
+    /// The user-data the fake controller serves.
+    const USER_DATA: &[u8] = b"#cloud-config";
+
+    /// The answers a [`FakeHost`] call gives, in order.
+    type Script<T> = RefCell<VecDeque<Result<T, ClientError>>>;
+
+    fn script<T>(results: impl IntoIterator<Item = Result<T, ClientError>>) -> Script<T> {
+        RefCell::new(results.into_iter().collect())
+    }
+
+    /// A [`Host`] that records every call and answers the report, the bootstrap and
+    /// the network data from their scripts (then a success). The deploy registers [`DISK_BOOT_ENTRY`] unless
     /// `boot_entry` says otherwise, and `BootNext` and `/provisioned` succeed unless
-    /// told to fail. Its clock only moves on report tries and sleeps.
+    /// told to fail. Its clock only moves on
+    /// those three calls and sleeps.
     struct FakeHost {
         calls: RefCell<Vec<Call>>,
-        report_results: RefCell<VecDeque<Result<(), ClientError>>>,
+        report_results: Script<()>,
+        bootstrap_results: Script<Vec<u8>>,
+        network_data_results: Script<Option<Vec<u8>>>,
         boot_entry: Option<u16>,
         boot_next_fails: bool,
         provisioned_fails: bool,
-        start: Instant,
         elapsed: Cell<Duration>,
     }
 
@@ -1675,11 +1655,12 @@ mod tests {
         fn new(report_results: Vec<Result<(), ClientError>>) -> Self {
             FakeHost {
                 calls: RefCell::new(Vec::new()),
-                report_results: RefCell::new(report_results.into()),
+                report_results: script(report_results),
+                bootstrap_results: script([]),
+                network_data_results: script([]),
                 boot_entry: Some(DISK_BOOT_ENTRY),
                 boot_next_fails: false,
                 provisioned_fails: false,
-                start: Instant::now(),
                 elapsed: Cell::new(Duration::ZERO),
             }
         }
@@ -1700,7 +1681,7 @@ mod tests {
     impl Host for FakeHost {
         fn submit_report(&self, _: &InspectionReport) -> Result<(), ClientError> {
             self.record(Call::SubmitReport);
-            self.advance(REPORT_TRY);
+            self.advance(CALL_TIME);
             self.report_results
                 .borrow_mut()
                 .pop_front()
@@ -1708,11 +1689,19 @@ mod tests {
         }
         fn fetch_bootstrap(&self) -> Result<Vec<u8>, ClientError> {
             self.record(Call::FetchBootstrap);
-            Ok(b"#cloud-config".to_vec())
+            self.advance(CALL_TIME);
+            self.bootstrap_results
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Ok(USER_DATA.to_vec()))
         }
         fn fetch_network_data(&self) -> Result<Option<Vec<u8>>, ClientError> {
             self.record(Call::FetchNetworkData);
-            Ok(None)
+            self.advance(CALL_TIME);
+            self.network_data_results
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Ok(None))
         }
         fn provision_failed(&self, _: &'static str) -> Result<(), ClientError> {
             self.record(Call::ProvisionFailed);
@@ -1747,8 +1736,8 @@ mod tests {
         fn sleep(&self, d: Duration) {
             self.advance(d);
         }
-        fn now(&self) -> Instant {
-            self.start + self.elapsed.get()
+        fn elapsed(&self) -> Duration {
+            self.elapsed.get()
         }
     }
 
@@ -1781,7 +1770,7 @@ mod tests {
         }
     }
 
-    fn unreachable() -> Result<(), ClientError> {
+    fn unreachable<T>() -> Result<T, ClientError> {
         Err(ClientError::RetriesExhausted(Box::new(ClientError::Http(
             503,
         ))))
@@ -1967,6 +1956,153 @@ mod tests {
         let host = FakeHost::new(vec![Err(ClientError::Http(401)), Ok(())]);
         after_probe(&params("inspect", ""), true, probed(), &host).unwrap_err();
         assert_eq!(host.calls(), [Call::SubmitReport]);
+    }
+
+    // --- one beskar7.timeout budget for the whole run ------------------------------
+
+    #[test]
+    fn a_provisioning_report_is_retried_while_the_controller_is_down() {
+        let host = FakeHost::new(vec![unreachable(), unreachable()]);
+        after_probe(&params("", ""), false, probed(), &host).unwrap_err();
+        let mut want = vec![Call::SubmitReport; 2];
+        want.extend(PROVISION_CALLS);
+        want.push(Call::Reboot);
+        assert_eq!(host.calls(), want);
+    }
+
+    #[test]
+    fn an_unauthorized_provisioning_report_is_not_retried() {
+        let host = FakeHost::new(vec![Err(ClientError::Http(401))]);
+        let result = after_probe(&params("", ""), false, probed(), &host);
+        assert!(matches!(
+            result,
+            Err(RunError::Client(ClientError::Http(401)))
+        ));
+        assert_eq!(host.calls(), [Call::SubmitReport]);
+    }
+
+    #[test]
+    fn network_data_is_retried_while_the_controller_is_down() {
+        let host = FakeHost {
+            network_data_results: script([unreachable(), unreachable()]),
+            ..FakeHost::new(vec![])
+        };
+        after_probe(&params("", ""), false, probed(), &host).unwrap_err();
+        assert_eq!(
+            host.calls(),
+            [
+                Call::SubmitReport,
+                Call::FetchBootstrap,
+                Call::FetchNetworkData,
+                Call::FetchNetworkData,
+                Call::FetchNetworkData,
+                Call::Deploy,
+                Call::Provisioned,
+                Call::Reboot,
+            ]
+        );
+    }
+
+    #[test]
+    fn network_data_retries_stop_at_the_timeout_and_report_the_failure() {
+        // Report and bootstrap end at 16 s, so the 60 s budget has rounds at 16, 29, 42 and 55.
+        let host = FakeHost {
+            network_data_results: script((0..10).map(|_| unreachable())),
+            ..FakeHost::new(vec![])
+        };
+        let result = after_probe(&params("", "beskar7.timeout=60"), false, probed(), &host);
+        assert!(matches!(
+            result,
+            Err(RunError::NetworkData(ClientError::RetriesExhausted(_)))
+        ));
+        let mut want = vec![Call::SubmitReport, Call::FetchBootstrap];
+        want.extend([Call::FetchNetworkData; 4]);
+        want.push(Call::ProvisionFailed);
+        assert_eq!(host.calls(), want);
+    }
+
+    #[test]
+    fn a_refused_network_data_is_not_retried() {
+        let host = FakeHost {
+            network_data_results: script([Err(ClientError::NetworkDataRefused)]),
+            ..FakeHost::new(vec![])
+        };
+        after_probe(&params("", ""), false, probed(), &host).unwrap_err();
+        assert_eq!(
+            host.calls(),
+            [
+                Call::SubmitReport,
+                Call::FetchBootstrap,
+                Call::FetchNetworkData,
+                Call::ProvisionFailed,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_report_the_poll_and_network_data_share_one_deadline() {
+        // Calls start every 13 s after a failure and 8 s after a success: 0, 13, 21, 34, 42 and 55.
+        let host = FakeHost {
+            bootstrap_results: script([Err(ClientError::Http(404))]),
+            network_data_results: script((0..10).map(|_| unreachable())),
+            ..FakeHost::new(vec![unreachable()])
+        };
+        after_probe(&params("", "beskar7.timeout=60"), false, probed(), &host).unwrap_err();
+        assert_eq!(
+            host.calls(),
+            [
+                Call::SubmitReport,
+                Call::SubmitReport,
+                Call::FetchBootstrap,
+                Call::FetchBootstrap,
+                Call::FetchNetworkData,
+                Call::FetchNetworkData,
+                Call::ProvisionFailed,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_spent_budget_still_gives_each_call_one_round() {
+        let host = FakeHost {
+            elapsed: Cell::new(DEFAULT_RUN_BUDGET * 2),
+            network_data_results: script([unreachable()]),
+            ..FakeHost::new(vec![])
+        };
+        after_probe(&params("", ""), false, probed(), &host).unwrap_err();
+        assert_eq!(
+            host.calls(),
+            [
+                Call::SubmitReport,
+                Call::FetchBootstrap,
+                Call::FetchNetworkData,
+                Call::ProvisionFailed,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_bootstrap_poll_stops_at_the_timeout() {
+        // The report ends at 8 s, so the 60 s budget has polls at 8, 21, 34 and 47.
+        let host = FakeHost {
+            bootstrap_results: script((0..10).map(|_| Err(ClientError::Http(404)))),
+            ..FakeHost::new(vec![])
+        };
+        let result = after_probe(&params("", "beskar7.timeout=60"), false, probed(), &host);
+        assert!(matches!(result, Err(RunError::BootstrapTimeout)));
+        let mut want = vec![Call::SubmitReport];
+        want.extend([Call::FetchBootstrap; 4]);
+        assert_eq!(host.calls(), want);
+    }
+
+    #[test]
+    fn a_huge_timeout_does_not_panic() {
+        let timeout = format!("beskar7.timeout={}", u64::MAX);
+        for mode in ["", "inspect"] {
+            let host = FakeHost::new(vec![unreachable()]);
+            after_probe(&params(mode, &timeout), false, probed(), &host).unwrap_err();
+            assert_eq!(host.calls()[..2], [Call::SubmitReport; 2], "{mode}");
+        }
     }
 
     #[test]
@@ -2236,23 +2372,6 @@ mod tests {
                 assert!(!got.contains(name), "reason {got:?} names a device");
             }
         }
-    }
-
-    #[test]
-    fn poll_times_out_after_max_polls() {
-        let calls = Cell::new(0u32);
-        let sleeps = Cell::new(0u32);
-        let out = poll_bootstrap(
-            3,
-            |_| sleeps.set(sleeps.get() + 1),
-            || {
-                calls.set(calls.get() + 1);
-                Err(ClientError::Http(404))
-            },
-        );
-        assert!(matches!(out, Err(RunError::BootstrapTimeout)));
-        assert_eq!(calls.get(), 3); // exactly max_polls attempts
-        assert_eq!(sleeps.get(), 2); // no sleep after the final attempt
     }
 
     // --- the ESP preparation line and reason --------------------------------
