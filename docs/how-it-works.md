@@ -95,6 +95,16 @@ parameters on the kernel cmdline. The inspector then runs two phases:
    virtual media, another disk) runs instead, and it only sees disks the
    firmware connected before starting the Shell.
 
+`beskar7.timeout` (seconds, 30 minutes by default) is one time budget for the whole
+run, counted from the start of the inspector, so driver loading and DHCP use it
+too. While the controller can't be reached, the inspector keeps retrying the
+report and the network data fetch until the budget runs out. The wait for
+bootstrap data stops at the same deadline. A `401` or another refusal stops the
+run at once. If an earlier step used up the budget, each later call still gets one
+round of up to 5 tries, so a run can end a few minutes past the deadline. The
+budget doesn't limit the image write or the callbacks after it, and clean mode
+ignores it.
+
 **Clean mode** (`beskar7.mode=clean`, v4.4): when a released host has
 `spec.cleaning.mode: Metadata`, the controller boots the inspector in clean mode
 instead. It brings up the network, waits for the disk list to settle, and zeroes
@@ -118,7 +128,7 @@ brings up the network (DHCP), probes the hardware, picks the disk a claim withou
 a pin would write (but never writes it), `POST`s the report and powers off. No
 eligible disk is not a failure. If the network doesn't come up or the report is
 not accepted, it also powers off. While the controller can't be reached it keeps
-retrying the report within `beskar7.timeout` (30 minutes by default). A boot
+retrying the report within `beskar7.timeout`. A boot
 whose cmdline can't be parsed parks, since the inspector can't tell it's an
 inspect boot. Two different `beskar7.mode` values on one cmdline are refused. It never
 calls any other endpoint, fetches an image, or touches a disk, the ESP or the UEFI

@@ -7,7 +7,7 @@ show the same thing:
 ```
 [    4.812] beskar7: network: DHCP lease 10.0.0.17/24 on eno1 from 10.0.0.1, gateway 10.0.0.1, 1 DNS servers
 [    5.604] beskar7: inspect: report accepted
-[    5.711] beskar7: bootstrap: not ready yet (callback returned HTTP 404), next try in 5s (1/360)
+[    5.711] beskar7: bootstrap: not ready yet (callback returned HTTP 404), next try in 5s (1795s left)
 [   41.230] beskar7: image: 1.2 GiB / 4.0 GiB (30%), 48.0 MiB/s
 ```
 
