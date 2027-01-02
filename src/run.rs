@@ -1636,10 +1636,10 @@ mod tests {
     }
 
     /// A [`Host`] that records every call and answers the report, the bootstrap and
-    /// the network data from their scripts (then a success). The deploy registers [`DISK_BOOT_ENTRY`] unless
-    /// `boot_entry` says otherwise, and `BootNext` and `/provisioned` succeed unless
-    /// told to fail. Its clock only moves on
-    /// those three calls and sleeps.
+    /// the network data from their scripts (then a success). The deploy registers
+    /// [`DISK_BOOT_ENTRY`] unless `boot_entry` says otherwise, and `BootNext` and
+    /// `/provisioned` succeed unless told to fail. Its clock only moves on those three
+    /// calls and sleeps.
     struct FakeHost {
         calls: RefCell<Vec<Call>>,
         report_results: Script<()>,
